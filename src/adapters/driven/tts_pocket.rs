@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use crate::adapters::driven::ort_runtime::OrtRuntime;
 use crate::adapters::driven::pocket_tokenizer::PocketTokenizer;
 use crate::application::ports::{SynthesisOutput, TtsEngine};
-use crate::domain::audio::{TTS_SAMPLE_RATE, chunk_text, resample_mono, validate_reference_wav};
+use crate::domain::audio::{
+    TTS_SAMPLE_RATE, chunk_text_grouped, resample_mono, validate_reference_wav,
+};
 use crate::domain::error::DomainError;
 use crate::domain::voice::{
     BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceSpec, builtin_base_voices,
@@ -32,10 +34,11 @@ const DEFAULT_MAX_SPEAKER_CACHE_ENTRIES: usize = 32;
 const DEFAULT_LATENT_DIM: usize = 32;
 const DEFAULT_EMBED_DIM: usize = 1024;
 const DEFAULT_BOS_BEFORE_VOICE_FILE: &str = "bos_before_voice.npy";
-const FLOW_MATCHING_STEPS: usize = 1;
+const FLOW_MATCHING_STEPS: usize = 8;
 const FLOW_TEMPERATURE: f32 = 0.7;
 const EOS_LOGIT_THRESHOLD: f32 = -4.0;
 const DEFAULT_FRAMES_AFTER_EOS: usize = 2;
+const MIN_GENERATION_FRAMES: usize = 4;
 const MAX_GENERATION_FRAMES: usize = 1_500;
 const MIMI_DECODE_CHUNK_FRAMES: usize = 15;
 const INTER_CHUNK_SILENCE_SAMPLES: usize = 2_880;
@@ -331,7 +334,7 @@ fn run_synthesis_blocking(
     };
 
     let max_tokens_per_chunk = loaded.bundle.max_token_per_chunk.filter(|&n| n > 0);
-    let text_chunks = chunk_text(text);
+    let text_chunks = chunk_text_grouped(text, 200);
     let mut token_chunks = Vec::with_capacity(text_chunks.len());
     for chunk in &text_chunks {
         let prepared = prepare_text_prompt(chunk, &loaded.bundle);
@@ -1646,7 +1649,7 @@ fn generate_latent_frames(
     }
 
     let text_tokens = text_embeddings.shape()[1];
-    let min_frames = 1usize
+    let min_frames = MIN_GENERATION_FRAMES
         .saturating_add(frames_after_eos)
         .min(MAX_GENERATION_FRAMES);
     let max_frames = (text_tokens.saturating_mul(8) + 48).clamp(min_frames, MAX_GENERATION_FRAMES);
@@ -1665,7 +1668,11 @@ fn generate_latent_frames(
             &empty_text,
         )?;
 
-        if eos_step.is_none() && eos_logit.is_finite() && eos_logit > EOS_LOGIT_THRESHOLD {
+        if eos_step.is_none()
+            && step >= MIN_GENERATION_FRAMES
+            && eos_logit.is_finite()
+            && eos_logit > EOS_LOGIT_THRESHOLD
+        {
             eos_step = Some(step);
         }
 
@@ -2061,6 +2068,13 @@ fn run_mimi_decoder(
             states.insert(name, val);
         }
         pcm.extend_from_slice(&chunk_audio);
+    }
+
+    // Apply a 5 ms half-cosine fade-in (120 samples at 24 kHz) to eliminate sample-0 DC clicks.
+    let fade_samples = pcm.len().min(120);
+    for (i, sample) in pcm[..fade_samples].iter_mut().enumerate() {
+        let ramp = 0.5 * (1.0 - (PI * i as f32 / fade_samples as f32).cos());
+        *sample *= ramp;
     }
 
     Ok(pcm)

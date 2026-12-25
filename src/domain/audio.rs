@@ -388,6 +388,31 @@ pub fn chunk_text(text: &str) -> Vec<String> {
     chunks
 }
 
+/// Groups consecutive short sentences into natural-prosody chunks up to `max_chars`
+/// so batch TTS engines never synthesize isolated 1-word fragments (e.g. "Olá!").
+pub fn chunk_text_grouped(text: &str, max_chars: usize) -> Vec<String> {
+    let sentences = chunk_text(text);
+    let limit = max_chars.max(60);
+    let mut grouped = Vec::new();
+    let mut current = String::new();
+
+    for sentence in sentences {
+        let cur_len = current.chars().count();
+        let next_len = sentence.chars().count();
+        if !current.is_empty() && cur_len + 1 + next_len > limit {
+            grouped.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(&sentence);
+    }
+    if !current.is_empty() {
+        grouped.push(current);
+    }
+    grouped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +424,25 @@ mod tests {
         let first = chunker.push(". Tudo pronto? Sim");
         assert_eq!(first, vec!["Olá, agente.", "Tudo pronto?"]);
         assert_eq!(chunker.flush().as_deref(), Some("Sim"));
+    }
+
+    #[test]
+    fn chunk_text_grouped_packs_short_greetings_with_next_sentence() {
+        let grouped = chunk_text_grouped(
+            "Olá! Agora estou falando com uma voz muito mais natural em português brasileiro.",
+            220,
+        );
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(
+            grouped[0],
+            "Olá! Agora estou falando com uma voz muito mais natural em português brasileiro."
+        );
+
+        let split = chunk_text_grouped(
+            "Primeira frase longa com bastante contexto para testar agrupamento. Segunda frase longa com bastante contexto para forçar divisão.",
+            75,
+        );
+        assert_eq!(split.len(), 2);
     }
 
     #[test]

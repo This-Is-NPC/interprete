@@ -7,7 +7,7 @@ use tracing::info;
 use crate::application::model_service::ModelService;
 use crate::application::ports::{AudioCodec, TranscriptResult};
 use crate::domain::audio::{
-    AudioFormat, STT_SAMPLE_RATE, TTS_SAMPLE_RATE, apply_fx, apply_gain_db, chunk_text,
+    AudioFormat, STT_SAMPLE_RATE, TTS_SAMPLE_RATE, apply_fx, apply_gain_db, chunk_text_grouped,
     decode_wav_mono_f32, encode_wav_pcm16, f32_to_pcm16_le, pcm16_le_to_f32, resample_mono,
 };
 use crate::domain::error::DomainError;
@@ -133,7 +133,7 @@ impl AudioService {
 
         let started = Instant::now();
         let engine = self.models.resolve_tts(req.voice.engine).await?;
-        let chunks = chunk_text(&req.input);
+        let chunks = chunk_text_grouped(&req.input, 220);
 
         let mut full_samples = Vec::new();
         let mut sample_rate = TTS_SAMPLE_RATE;

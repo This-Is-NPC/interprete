@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::adapters::driven::ort_runtime::OrtRuntime;
 use crate::application::ports::{SynthesisOutput, TtsEngine};
-use crate::domain::audio::chunk_text;
+use crate::domain::audio::chunk_text_grouped;
 use crate::domain::error::DomainError;
 use crate::domain::voice::{
     BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceBlend, VoiceSpec, blend_vectors,
@@ -23,7 +23,7 @@ use crate::domain::voice::{
 pub const SUPERTONIC_MODEL_ID: &str = "supertonic-2-onnx";
 pub const SUPERTONIC_SAMPLE_RATE: u32 = 44_100;
 
-const DEFAULT_DENOISING_STEPS: usize = 5;
+const DEFAULT_DENOISING_STEPS: usize = 10;
 const INTER_CHUNK_SILENCE_SECS: f32 = 0.15;
 
 const TTS_CONFIG_FILE: &str = "tts.json";
@@ -935,7 +935,7 @@ impl TtsEngine for SupertonicTtsEngine {
             })?;
             let sample_rate = loaded.config.ae.sample_rate;
 
-            let chunks = chunk_text(&text_owned);
+            let chunks = chunk_text_grouped(&text_owned, 260);
             if chunks.is_empty() {
                 return Ok(SynthesisOutput {
                     samples: Vec::new(),
