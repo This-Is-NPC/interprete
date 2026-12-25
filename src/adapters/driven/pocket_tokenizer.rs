@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::domain::error::DomainError;
 
 /// `SentencePiece` whitespace marker (`▁`, U+2581).
 pub const SPIECE_UNDERLINE: char = '\u{2581}';
+
+/// Maximum allowed nesting depth for deprecated protobuf wire-type 3/4 groups.
+const MAX_PROTO_GROUP_DEPTH: usize = 64;
 
 /// Piece classification matching `sentencepiece.ModelProto.SentencePiece.Type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +43,9 @@ pub struct SentencePieceEntry {
     pub piece_type: PieceType,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct NormalizerConfig {
+    name: String,
     add_dummy_prefix: bool,
     remove_extra_whitespaces: bool,
     escape_whitespaces: bool,
@@ -48,6 +54,7 @@ struct NormalizerConfig {
 impl Default for NormalizerConfig {
     fn default() -> Self {
         Self {
+            name: String::new(),
             add_dummy_prefix: true,
             remove_extra_whitespaces: true,
             escape_whitespaces: true,
@@ -59,19 +66,24 @@ impl Default for NormalizerConfig {
 struct TrainerConfig {
     byte_fallback: bool,
     unk_id: Option<i64>,
+    #[cfg(test)]
     bos_id: Option<i64>,
+    #[cfg(test)]
     eos_id: Option<i64>,
 }
 
 /// Pure-Rust `SentencePiece` Unigram tokenizer loaded from a `tokenizer.model` protobuf file.
 #[derive(Debug, Clone)]
 pub struct PocketTokenizer {
+    #[cfg(test)]
     pieces: Vec<SentencePieceEntry>,
     vocab_map: HashMap<String, (i64, f32)>,
     byte_pieces: [Option<i64>; 256],
     max_piece_bytes: usize,
     unk_id: i64,
+    #[cfg(test)]
     bos_id: Option<i64>,
+    #[cfg(test)]
     eos_id: Option<i64>,
     unk_score: f64,
     byte_fallback: bool,
@@ -147,15 +159,16 @@ impl PocketTokenizer {
             match entry.piece_type {
                 PieceType::Normal | PieceType::UserDefined => {
                     if !entry.piece.is_empty() {
-                        max_piece_bytes = max_piece_bytes.max(entry.piece.len());
                         let score = if entry.piece_type == PieceType::UserDefined {
                             0.0
                         } else {
-                            if entry.score.is_finite() {
-                                min_normal_score = min_normal_score.min(entry.score);
+                            if !entry.score.is_finite() {
+                                continue;
                             }
+                            min_normal_score = min_normal_score.min(entry.score);
                             entry.score
                         };
+                        max_piece_bytes = max_piece_bytes.max(entry.piece.len());
                         vocab_map.entry(entry.piece.clone()).or_insert((id, score));
                     }
                 }
@@ -182,12 +195,15 @@ impl PocketTokenizer {
         };
 
         Ok(Self {
+            #[cfg(test)]
             pieces,
             vocab_map,
             byte_pieces,
             max_piece_bytes: max_piece_bytes.max(1),
             unk_id,
+            #[cfg(test)]
             bos_id: trainer.bos_id.filter(|&id| id >= 0),
+            #[cfg(test)]
             eos_id: trainer.eos_id.filter(|&id| id >= 0),
             unk_score,
             byte_fallback: trainer.byte_fallback || has_byte_pieces,
@@ -196,26 +212,31 @@ impl PocketTokenizer {
     }
 
     /// Returns the total vocabulary size.
+    #[cfg(test)]
     pub fn vocab_size(&self) -> usize {
         self.pieces.len()
     }
 
     /// Returns the `<unk>` token ID.
+    #[cfg(test)]
     pub fn unk_id(&self) -> i64 {
         self.unk_id
     }
 
     /// Returns the configured BOS token ID if present.
+    #[cfg(test)]
     pub fn bos_id(&self) -> Option<i64> {
         self.bos_id
     }
 
     /// Returns the configured EOS token ID if present.
+    #[cfg(test)]
     pub fn eos_id(&self) -> Option<i64> {
         self.eos_id
     }
 
     /// Looks up the raw piece string for a token ID.
+    #[cfg(test)]
     pub fn decode_piece(&self, id: i64) -> Option<&str> {
         let idx = usize::try_from(id).ok()?;
         self.pieces.get(idx).map(|p| p.piece.as_str())
@@ -228,57 +249,59 @@ impl PocketTokenizer {
             return Vec::new();
         }
 
-        let n = normalized.len();
         let mut boundaries: Vec<usize> = normalized.char_indices().map(|(i, _)| i).collect();
-        boundaries.push(n);
+        boundaries.push(normalized.len());
+        let num_chars = boundaries.len() - 1;
 
-        let mut best_score = vec![f64::NEG_INFINITY; n + 1];
-        let mut best_prev = vec![0usize; n + 1];
-        let mut best_step = vec![ViterbiStep::None; n + 1];
+        let mut best_score = vec![f64::NEG_INFINITY; num_chars + 1];
+        let mut best_prev = vec![0usize; num_chars + 1];
+        let mut best_step = vec![ViterbiStep::None; num_chars + 1];
         best_score[0] = 0.0;
 
-        for (b_idx, &start) in boundaries[..boundaries.len() - 1].iter().enumerate() {
-            let base = best_score[start];
+        for start_idx in 0..num_chars {
+            let base = best_score[start_idx];
             if !base.is_finite() {
                 continue;
             }
 
+            let start_byte = boundaries[start_idx];
             let mut matched_single_char = false;
-            let next_char_end = boundaries[b_idx + 1];
 
-            for &end in &boundaries[b_idx + 1..] {
-                if end - start > self.max_piece_bytes {
+            for end_idx in (start_idx + 1)..=num_chars {
+                let end_byte = boundaries[end_idx];
+                if end_byte - start_byte > self.max_piece_bytes {
                     break;
                 }
-                if let Some(&(id, score)) = self.vocab_map.get(&normalized[start..end]) {
-                    if end == next_char_end {
+                if let Some(&(id, score)) = self.vocab_map.get(&normalized[start_byte..end_byte]) {
+                    if end_idx == start_idx + 1 {
                         matched_single_char = true;
                     }
                     let cand = base + f64::from(score);
-                    if cand > best_score[end] {
-                        best_score[end] = cand;
-                        best_prev[end] = start;
-                        best_step[end] = ViterbiStep::Token(id);
+                    if cand > best_score[end_idx] {
+                        best_score[end_idx] = cand;
+                        best_prev[end_idx] = start_idx;
+                        best_step[end_idx] = ViterbiStep::Token(id);
                     }
                 }
             }
 
             if !matched_single_char {
+                let next_idx = start_idx + 1;
                 let unk_cand = base + self.unk_score;
-                if unk_cand > best_score[next_char_end] {
-                    best_score[next_char_end] = unk_cand;
-                    best_prev[next_char_end] = start;
-                    best_step[next_char_end] = ViterbiStep::UnknownChar;
+                if unk_cand > best_score[next_idx] {
+                    best_score[next_idx] = unk_cand;
+                    best_prev[next_idx] = start_idx;
+                    best_step[next_idx] = ViterbiStep::UnknownChar;
                 }
             }
         }
 
-        // Backtrack from end to start.
+        // Backtrack from end to start over character boundary indices.
         let mut segments = Vec::new();
-        let mut cursor = n;
+        let mut cursor = num_chars;
         while cursor > 0 {
             let prev = best_prev[cursor];
-            segments.push((prev, cursor, best_step[cursor]));
+            segments.push((boundaries[prev], boundaries[cursor], best_step[cursor]));
             cursor = prev;
         }
         segments.reverse();
@@ -317,9 +340,16 @@ impl PocketTokenizer {
     }
 
     fn normalize(&self, text: &str) -> String {
+        let lower_name = self.normalizer.name.to_ascii_lowercase();
+        let unicode_norm: String = if lower_name.contains("nfkc") || lower_name.contains("nmt") {
+            text.nfkc().collect()
+        } else {
+            text.nfc().collect()
+        };
+
         let collapsed = if self.normalizer.remove_extra_whitespaces {
-            let mut out = String::with_capacity(text.len());
-            for (idx, word) in text.split_whitespace().enumerate() {
+            let mut out = String::with_capacity(unicode_norm.len());
+            for (idx, word) in unicode_norm.split_whitespace().enumerate() {
                 if idx > 0 {
                     out.push(' ');
                 }
@@ -327,7 +357,7 @@ impl PocketTokenizer {
             }
             out
         } else {
-            text.to_string()
+            unicode_norm
         };
 
         if collapsed.is_empty() {
@@ -340,7 +370,7 @@ impl PocketTokenizer {
                 out.push(SPIECE_UNDERLINE);
             }
             for ch in collapsed.chars() {
-                if ch == ' ' {
+                if ch.is_whitespace() {
                     out.push(SPIECE_UNDERLINE);
                 } else {
                     out.push(ch);
@@ -395,8 +425,24 @@ fn parse_trainer_spec(bytes: &[u8]) -> Result<TrainerConfig, DomainError> {
         match (field_number, wire_type) {
             (35, 0) => cfg.byte_fallback = reader.read_varint()? != 0,
             (40, 0) => cfg.unk_id = Some(i64::from(reader.read_varint()? as i32)),
-            (41, 0) => cfg.bos_id = Some(i64::from(reader.read_varint()? as i32)),
-            (42, 0) => cfg.eos_id = Some(i64::from(reader.read_varint()? as i32)),
+            (41, 0) => {
+                let val = i64::from(reader.read_varint()? as i32);
+                #[cfg(test)]
+                {
+                    cfg.bos_id = Some(val);
+                }
+                #[cfg(not(test))]
+                let _ = val;
+            }
+            (42, 0) => {
+                let val = i64::from(reader.read_varint()? as i32);
+                #[cfg(test)]
+                {
+                    cfg.eos_id = Some(val);
+                }
+                #[cfg(not(test))]
+                let _ = val;
+            }
             (_, wt) => reader.skip_field(wt)?,
         }
     }
@@ -411,6 +457,7 @@ fn parse_normalizer_spec(bytes: &[u8]) -> Result<NormalizerConfig, DomainError> 
     while !reader.is_empty() {
         let (field_number, wire_type) = reader.read_tag()?;
         match (field_number, wire_type) {
+            (1, 2) => cfg.name = reader.read_string()?,
             (3, 0) => cfg.add_dummy_prefix = reader.read_varint()? != 0,
             (4, 0) => cfg.remove_extra_whitespaces = reader.read_varint()? != 0,
             (5, 0) => cfg.escape_whitespaces = reader.read_varint()? != 0,
@@ -510,6 +557,10 @@ impl<'a> ProtoReader<'a> {
     }
 
     fn skip_field(&mut self, wire_type: u8) -> Result<(), DomainError> {
+        self.skip_field_with_depth(wire_type, 0)
+    }
+
+    fn skip_field_with_depth(&mut self, wire_type: u8, depth: usize) -> Result<(), DomainError> {
         match wire_type {
             0 => {
                 let _ = self.read_varint()?;
@@ -532,13 +583,18 @@ impl<'a> ProtoReader<'a> {
                 Ok(())
             }
             3 => {
+                if depth >= MAX_PROTO_GROUP_DEPTH {
+                    return Err(DomainError::Integrity(format!(
+                        "protobuf group nesting exceeds maximum depth {MAX_PROTO_GROUP_DEPTH}"
+                    )));
+                }
                 // Deprecated protobuf start-group; consume until matching end-group (4).
                 loop {
                     let (_, inner_wt) = self.read_tag()?;
                     if inner_wt == 4 {
                         return Ok(());
                     }
-                    self.skip_field(inner_wt)?;
+                    self.skip_field_with_depth(inner_wt, depth + 1)?;
                 }
             }
             5 => {
@@ -647,6 +703,25 @@ mod tests {
         proto
     }
 
+    fn encode_normalizer_spec(
+        name: Option<&str>,
+        add_dummy_prefix: bool,
+        remove_extra_whitespaces: bool,
+        escape_whitespaces: bool,
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        if let Some(n) = name {
+            push_bytes_field(&mut msg, 1, n.as_bytes());
+        }
+        push_tag(&mut msg, 3, 0);
+        push_varint(&mut msg, u64::from(add_dummy_prefix));
+        push_tag(&mut msg, 4, 0);
+        push_varint(&mut msg, u64::from(remove_extra_whitespaces));
+        push_tag(&mut msg, 5, 0);
+        push_varint(&mut msg, u64::from(escape_whitespaces));
+        msg
+    }
+
     #[test]
     fn viterbi_prefers_higher_scoring_unigram_segmentation() {
         let model_bytes = build_synthetic_model(false);
@@ -707,25 +782,10 @@ mod tests {
         ));
     }
 
-    fn encode_normalizer_spec(
-        add_dummy_prefix: bool,
-        remove_extra_whitespaces: bool,
-        escape_whitespaces: bool,
-    ) -> Vec<u8> {
-        let mut msg = Vec::new();
-        push_tag(&mut msg, 3, 0);
-        push_varint(&mut msg, u64::from(add_dummy_prefix));
-        push_tag(&mut msg, 4, 0);
-        push_varint(&mut msg, u64::from(remove_extra_whitespaces));
-        push_tag(&mut msg, 5, 0);
-        push_varint(&mut msg, u64::from(escape_whitespaces));
-        msg
-    }
-
     #[test]
     fn normalizer_spec_uses_sentencepiece_proto_field_numbers() {
         let mut model_bytes = build_synthetic_model(false);
-        let normalizer = encode_normalizer_spec(true, false, true);
+        let normalizer = encode_normalizer_spec(None, true, false, true);
         push_bytes_field(&mut model_bytes, 3, &normalizer);
 
         let tok = PocketTokenizer::from_bytes(&model_bytes).unwrap();
@@ -741,5 +801,89 @@ mod tests {
         // With remove_extra_whitespaces=false, repeated spaces remain as explicit `▁` pieces.
         let spaced_ids = tok.encode("hello  world!");
         assert_eq!(spaced_ids, vec![4, 3, 7, 10]);
+    }
+
+    #[test]
+    fn deep_protobuf_group_nesting_is_rejected_with_integrity_error() {
+        let mut crafted = Vec::new();
+        // Nest MAX_PROTO_GROUP_DEPTH + 1 start-group tags (wire type 3) on field 99.
+        for _ in 0..=MAX_PROTO_GROUP_DEPTH {
+            push_tag(&mut crafted, 99, 3);
+        }
+        for _ in 0..=MAX_PROTO_GROUP_DEPTH {
+            push_tag(&mut crafted, 99, 4);
+        }
+        let err = PocketTokenizer::from_bytes(&crafted)
+            .expect_err("deeply nested protobuf groups must fail");
+        assert!(matches!(err, DomainError::Integrity(_)));
+    }
+
+    #[test]
+    fn non_finite_piece_scores_are_filtered_out() {
+        let mut proto = Vec::new();
+        let pieces: Vec<(&str, f32, u64)> = vec![
+            ("<unk>", 0.0, 2),               // 0
+            ("▁", -5.0, 1),                  // 1
+            ("▁bad", f32::NAN, 1),           // 2 (filtered out)
+            ("▁inf", f32::INFINITY, 1),      // 3 (filtered out)
+            ("▁ninf", f32::NEG_INFINITY, 1), // 4 (filtered out)
+            ("▁ok", -1.0, 1),                // 5
+            ("b", -4.0, 1),                  // 6
+            ("a", -4.0, 1),                  // 7
+            ("d", -4.0, 1),                  // 8
+        ];
+        for (piece, score, ty) in pieces {
+            push_bytes_field(&mut proto, 1, &encode_piece(piece, score, ty));
+        }
+        let tok = PocketTokenizer::from_bytes(&proto).unwrap();
+
+        // "bad" must fall back to valid character pieces rather than picking the NaN piece (ID 2).
+        assert_eq!(tok.encode("bad"), vec![1, 6, 7, 8]);
+        // "ok" encodes cleanly to ID 5.
+        assert_eq!(tok.encode("ok"), vec![5]);
+        // "+inf"/"-inf" pieces are absent from vocab_map.
+        assert!(!tok.vocab_map.contains_key("▁bad"));
+        assert!(!tok.vocab_map.contains_key("▁inf"));
+        assert!(!tok.vocab_map.contains_key("▁ninf"));
+    }
+
+    #[test]
+    fn nfd_portuguese_normalizes_to_nfc_and_nfkc_when_configured() {
+        let mut proto = Vec::new();
+        let pieces: Vec<(&str, f32, u64)> = vec![
+            ("<unk>", 0.0, 2), // 0
+            ("▁", -5.0, 1),    // 1
+            ("▁não", -1.0, 1), // 2 (precomposed NFC 'ã')
+            ("▁fi", -1.0, 1),  // 3 (NFKC target for 'ﬁ' U+FB01)
+        ];
+        for (piece, score, ty) in pieces {
+            push_bytes_field(&mut proto, 1, &encode_piece(piece, score, ty));
+        }
+
+        // Default normalizer (no NFKC/NMT name) applies NFC so NFD "na\u{0303}o" matches "▁não".
+        let default_tok = PocketTokenizer::from_bytes(&proto).unwrap();
+        assert_eq!(default_tok.encode("na\u{0303}o"), vec![2]);
+
+        // NormalizerSpec name containing "nmt" or "nfkc" applies NFKC so 'ﬁ' -> "fi".
+        let mut nfkc_proto = proto;
+        let norm = encode_normalizer_spec(Some("nmt_nfkc"), true, true, true);
+        push_bytes_field(&mut nfkc_proto, 3, &norm);
+        let compat_tok = PocketTokenizer::from_bytes(&nfkc_proto).unwrap();
+        assert_eq!(compat_tok.encode("na\u{0303}o \u{FB01}"), vec![2, 3]);
+    }
+
+    #[test]
+    fn non_ascii_whitespace_escapes_to_spiece_underline() {
+        let mut model_bytes = build_synthetic_model(false);
+        // remove_extra_whitespaces=false, escape_whitespaces=true, NFC (not NFKC) so \u{00A0}
+        // remains a non-ASCII whitespace char until escape_whitespaces converts it.
+        let normalizer = encode_normalizer_spec(Some("identity"), true, false, true);
+        push_bytes_field(&mut model_bytes, 3, &normalizer);
+
+        let tok = PocketTokenizer::from_bytes(&model_bytes).unwrap();
+        // Both NBSP (\u{00A0}) and tab (\t) escape to `▁`, allowing "▁world" (ID 7) to match.
+        assert_eq!(tok.encode("hello\u{00A0}world!"), vec![4, 7, 10]);
+        assert_eq!(tok.encode("hello\tworld!"), vec![4, 7, 10]);
+        assert_eq!(tok.encode("hello\u{00A0}\tworld!"), vec![4, 3, 7, 10]);
     }
 }

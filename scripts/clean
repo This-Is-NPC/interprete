@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
 # Prune heavy incremental/doc caches by default; pass --all for full cargo clean.
 if [[ "${1:-}" == "--all" ]]; then
   cargo clean

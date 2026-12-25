@@ -96,7 +96,7 @@
       color: var(--muted);
       font-weight: 500;
     }
-    select, textarea, input[type="file"] {
+    select, textarea, input[type="file"], input[type="password"] {
       width: 100%;
       background: var(--panel-2);
       color: var(--text);
@@ -105,7 +105,7 @@
       padding: 10px 12px;
       font: inherit;
     }
-    select:focus, textarea:focus {
+    select:focus, textarea:focus, input[type="password"]:focus {
       outline: 2px solid var(--accent);
       outline-offset: 1px;
     }
@@ -310,7 +310,7 @@
     </section>
 
     <details id="advancedDetails">
-      <summary>Opções avançadas (velocidade, efeito rádio, clonar voz, blend)</summary>
+      <summary>Opções avançadas (velocidade, efeito rádio, clonar voz, blend, token)</summary>
       <div class="details-body">
         <div class="row-2">
           <label>
@@ -378,6 +378,11 @@
         <div id="piperControls" class="subbox hidden">
           <span class="hint">O Piper usa diretamente a voz escolhida acima — ideal quando você quer respostas instantâneas usando pouca CPU.</span>
         </div>
+
+        <label>
+          Bearer Token (opcional)
+          <input id="bearerToken" type="password" autocomplete="off" placeholder="Deixe vazio se a API não exigir autenticação" />
+        </label>
       </div>
     </details>
 
@@ -471,18 +476,35 @@
       { id: 'af_heart', engine: 'kokoro', language: 'en-US' }
     ];
 
+    const MAX_REF_FILE_BYTES = 5 * 1024 * 1024;
+    const MAX_WS_LOG_ENTRIES = 200;
+
     let modelsById = {};
     let allVoices = FALLBACK_VOICES.slice();
     let currentBlobUrl = null;
     let refAudioB64 = null;
-    let pullingModel = false;
+    let bearerToken = '';
+    let tokenReloadTimer = null;
+    let synthesizing = false;
+    let pullingModelId = null;
 
     let ws = null;
     let wsSampleRate = 24000;
     let audioCtx = null;
+    let activeSources = new Set();
     let micStream = null;
+    let micSource = null;
     let micProc = null;
+    let micStarting = false;
     let nextPlayTime = 0;
+
+    function authHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (bearerToken) {
+        headers['Authorization'] = `Bearer ${bearerToken}`;
+      }
+      return headers;
+    }
 
     function setStatus(text, cls = '') {
       const el = $('ttsStatus');
@@ -491,11 +513,15 @@
     }
 
     function logWs(msg) {
+      const logEl = $('wsLog');
       const el = document.createElement('div');
       const ts = new Date().toLocaleTimeString('pt-BR', { hour12: false });
       el.textContent = `[${ts}] ${msg}`;
-      $('wsLog').appendChild(el);
-      $('wsLog').scrollTop = $('wsLog').scrollHeight;
+      logEl.appendChild(el);
+      while (logEl.children.length > MAX_WS_LOG_ENTRIES) {
+        logEl.removeChild(logEl.firstChild);
+      }
+      logEl.scrollTop = logEl.scrollHeight;
     }
 
     function voiceLabel(v) {
@@ -529,8 +555,9 @@
       }
       const sizeText = rec.size_mb ? ` (~${rec.size_mb} MB)` : '';
       $('downloadBannerText').textContent = `${rec.name}${sizeText} ainda não foi baixado.`;
-      $('pullBtn').disabled = pullingModel;
-      $('pullBtn').textContent = pullingModel ? 'Baixando e verificando SHA-256…' : '⬇ Baixar modelo agora';
+      const isPullingThis = pullingModelId === meta.modelId;
+      $('pullBtn').disabled = pullingModelId !== null;
+      $('pullBtn').textContent = isPullingThis ? 'Baixando e verificando SHA-256…' : '⬇ Baixar modelo agora';
       banner.classList.remove('hidden');
     }
 
@@ -567,10 +594,15 @@
 
     async function loadMeta() {
       try {
+        const headers = authHeaders();
         const [modelsRes, voicesRes] = await Promise.all([
-          fetch('/v1/models'),
-          fetch('/v1/voices')
+          fetch('/v1/models', { headers }),
+          fetch('/v1/voices', { headers })
         ]);
+        if (modelsRes.status === 401 || voicesRes.status === 401) {
+          setStatus('Autenticação necessária: informe o Bearer Token em Opções avançadas.', 'error');
+          return;
+        }
         if (modelsRes.ok) {
           const models = (await modelsRes.json()).data || [];
           modelsById = {};
@@ -582,6 +614,9 @@
         }
         refreshEngineSelectLabels();
         populateVoicesForEngine();
+        if ($('ttsStatus').classList.contains('error')) {
+          setStatus('Pronto. Aperte Ctrl+Enter ou clique em Ouvir.', 'ok');
+        }
       } catch (err) {
         setStatus('Não foi possível consultar o servidor: ' + err.message, 'error');
       }
@@ -590,17 +625,17 @@
     async function pullSelectedModel() {
       const engine = $('engine').value;
       const meta = ENGINE_META[engine];
-      if (!meta || pullingModel) return;
+      if (!meta || pullingModelId !== null || synthesizing) return;
 
-      pullingModel = true;
-      $('pullBtn').disabled = true;
-      $('pullBtn').textContent = 'Baixando e verificando SHA-256…';
+      pullingModelId = meta.modelId;
+      updateDownloadBanner();
       $('playBtn').disabled = true;
       setStatus(`Baixando ${meta.modelId} e verificando SHA-256…`);
 
       try {
         const res = await fetch(`/v1/models/${encodeURIComponent(meta.modelId)}/pull`, {
-          method: 'POST'
+          method: 'POST',
+          headers: authHeaders()
         });
         if (!res.ok) {
           const errJson = await res.json().catch(() => null);
@@ -613,8 +648,10 @@
       } catch (err) {
         setStatus('Erro de rede ao baixar modelo: ' + err.message, 'error');
       } finally {
-        pullingModel = false;
-        $('playBtn').disabled = false;
+        pullingModelId = null;
+        if (!synthesizing) {
+          $('playBtn').disabled = false;
+        }
         updateDownloadBanner();
       }
     }
@@ -661,10 +698,13 @@
     }
 
     async function synthesizeAndPlay() {
+      if (synthesizing || pullingModelId !== null) return;
+
       const text = $('ttsText').value.trim();
       if (!text) return setStatus('Digite um texto antes de ouvir.', 'error');
 
       const btn = $('playBtn');
+      synthesizing = true;
       btn.disabled = true;
       setStatus('Gerando voz…');
       const started = performance.now();
@@ -678,7 +718,7 @@
         };
         const res = await fetch('/v1/audio/speech', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify(payload)
         });
         if (!res.ok) {
@@ -703,12 +743,27 @@
       } catch (err) {
         setStatus('Erro de conexão: ' + err.message, 'error');
       } finally {
-        btn.disabled = false;
+        synthesizing = false;
+        if (pullingModelId === null) {
+          btn.disabled = false;
+        }
       }
     }
 
+    function stopScheduledAudio() {
+      for (const src of activeSources) {
+        src.onended = null;
+        try { src.stop(); } catch (_) {}
+        try { src.disconnect(); } catch (_) {}
+      }
+      activeSources.clear();
+      nextPlayTime = 0;
+    }
+
     function playPcm16Chunk(arrayBuffer, sampleRate = 24000) {
+      if (!arrayBuffer || arrayBuffer.byteLength < 2 || arrayBuffer.byteLength % 2 !== 0) return;
       if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
       const view = new Int16Array(arrayBuffer);
       const buf = audioCtx.createBuffer(1, view.length, sampleRate);
       const ch = buf.getChannelData(0);
@@ -716,6 +771,11 @@
       const src = audioCtx.createBufferSource();
       src.buffer = buf;
       src.connect(audioCtx.destination);
+      activeSources.add(src);
+      src.onended = () => {
+        activeSources.delete(src);
+        try { src.disconnect(); } catch (_) {}
+      };
       const now = audioCtx.currentTime;
       if (nextPlayTime < now) nextPlayTime = now + 0.02;
       src.start(nextPlayTime);
@@ -723,21 +783,34 @@
     }
 
     function toggleWs() {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.close();
-        return;
+      if (ws) {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          $('wsConnectBtn').disabled = true;
+          $('wsConnectBtn').textContent = 'Desconectando…';
+          ws.close();
+          return;
+        }
+        if (ws.readyState === WebSocket.CLOSING) {
+          return;
+        }
       }
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/v1/realtime`);
+      const socket = new WebSocket(`${proto}//${location.host}/v1/realtime`);
+      ws = socket;
       ws.binaryType = 'arraybuffer';
-      ws.onopen = () => {
+      $('wsConnectBtn').textContent = 'Cancelar conexão';
+      logWs('Conectando em /v1/realtime…');
+
+      socket.onopen = () => {
+        if (ws !== socket) return;
         logWs('Conectado em /v1/realtime');
+        $('wsConnectBtn').disabled = false;
         $('wsConnectBtn').textContent = 'Desconectar WS';
         $('wsSpeakBtn').disabled = false;
         $('wsCancelBtn').disabled = false;
         $('micBtn').disabled = false;
         $('commitBtn').disabled = false;
-        ws.send(JSON.stringify({
+        socket.send(JSON.stringify({
           type: 'session.configure',
           language: $('language').value,
           voice: buildVoiceSpec(),
@@ -746,12 +819,22 @@
           output_format: 'pcm16'
         }));
       };
-      ws.onmessage = (ev) => {
+      socket.onerror = () => {
+        if (ws !== socket) return;
+        logWs('Erro na conexão WebSocket.');
+      };
+      socket.onmessage = (ev) => {
+        if (ws !== socket) return;
         if (typeof ev.data === 'string') {
           try {
             const parsed = JSON.parse(ev.data);
-            if (parsed.type === 'tts.audio_start' && parsed.sample_rate) {
-              wsSampleRate = parsed.sample_rate;
+            if (parsed.type === 'tts.audio_start') {
+              stopScheduledAudio();
+              if (parsed.sample_rate) {
+                wsSampleRate = parsed.sample_rate;
+              }
+            } else if (parsed.type === 'tts.cancelled') {
+              stopScheduledAudio();
             }
           } catch (_) {}
           logWs('← ' + ev.data);
@@ -759,14 +842,19 @@
           playPcm16Chunk(ev.data, wsSampleRate);
         }
       };
-      ws.onclose = () => {
+      socket.onclose = () => {
+        if (ws === socket) {
+          ws = null;
+        }
         logWs('Desconectado');
+        $('wsConnectBtn').disabled = false;
         $('wsConnectBtn').textContent = 'Conectar WS';
         $('wsSpeakBtn').disabled = true;
         $('wsCancelBtn').disabled = true;
         $('micBtn').disabled = true;
         $('commitBtn').disabled = true;
         stopMic();
+        stopScheduledAudio();
       };
     }
 
@@ -775,10 +863,18 @@
         stopMic();
         return;
       }
+      if (micStarting) return;
+      micStarting = true;
       try {
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
+        micStream = stream;
         if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        const src = audioCtx.createMediaStreamSource(micStream);
+        if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+        micSource = audioCtx.createMediaStreamSource(micStream);
         micProc = audioCtx.createScriptProcessor(4096, 1, 1);
         const ratio = audioCtx.sampleRate / 16000;
         micProc.onaudioprocess = (e) => {
@@ -792,18 +888,32 @@
           }
           ws.send(pcm.buffer);
         };
-        src.connect(micProc);
+        micSource.connect(micProc);
         micProc.connect(audioCtx.destination);
         $('micBtn').textContent = '⏹ Parar microfone';
         logWs('Microfone ativo (PCM16 16 kHz)');
       } catch (err) {
+        stopMic();
         logWs('Erro no microfone: ' + err.message);
+      } finally {
+        micStarting = false;
       }
     }
 
     function stopMic() {
-      if (micProc) { micProc.disconnect(); micProc = null; }
-      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (micSource) {
+        try { micSource.disconnect(); } catch (_) {}
+        micSource = null;
+      }
+      if (micProc) {
+        micProc.onaudioprocess = null;
+        try { micProc.disconnect(); } catch (_) {}
+        micProc = null;
+      }
+      if (micStream) {
+        micStream.getTracks().forEach(t => t.stop());
+        micStream = null;
+      }
       $('micBtn').textContent = '🎙 Gravar microfone';
     }
 
@@ -816,12 +926,36 @@
       const m = parseInt($('mixSlider').value, 10);
       $('mixVal').textContent = m === 0 ? '0%' : `${100 - m}% / ${m}%`;
     });
+    $('bearerToken').addEventListener('input', () => {
+      bearerToken = $('bearerToken').value.trim();
+      if (tokenReloadTimer) clearTimeout(tokenReloadTimer);
+      tokenReloadTimer = setTimeout(() => {
+        tokenReloadTimer = null;
+        loadMeta();
+      }, 300);
+    });
+    $('bearerToken').addEventListener('change', () => {
+      bearerToken = $('bearerToken').value.trim();
+      if (tokenReloadTimer) {
+        clearTimeout(tokenReloadTimer);
+        tokenReloadTimer = null;
+      }
+      loadMeta();
+    });
     $('refFile').addEventListener('change', (e) => {
       const file = e.target.files?.[0];
       if (!file) {
         refAudioB64 = null;
         $('clearRefBtn').classList.add('hidden');
         $('refInfo').classList.add('hidden');
+        return;
+      }
+      if (file.size > MAX_REF_FILE_BYTES) {
+        refAudioB64 = null;
+        $('refFile').value = '';
+        $('clearRefBtn').classList.add('hidden');
+        $('refInfo').classList.add('hidden');
+        setStatus(`Arquivo de referência muito grande (${(file.size / (1024 * 1024)).toFixed(1)} MB). O limite máximo é 5 MB.`, 'error');
         return;
       }
       const reader = new FileReader();
@@ -831,6 +965,12 @@
         $('clearRefBtn').classList.remove('hidden');
         $('refInfo').textContent = `Referência pronta em memória: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
         $('refInfo').classList.remove('hidden');
+      };
+      reader.onerror = () => {
+        refAudioB64 = null;
+        $('clearRefBtn').classList.add('hidden');
+        $('refInfo').classList.add('hidden');
+        setStatus('Não foi possível ler o arquivo de referência.', 'error');
       };
       reader.readAsDataURL(file);
     });
@@ -842,21 +982,31 @@
     });
     $('playBtn').addEventListener('click', synthesizeAndPlay);
     $('ttsText').addEventListener('keydown', (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') synthesizeAndPlay();
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        synthesizeAndPlay();
+      }
     });
     $('wsConnectBtn').addEventListener('click', toggleWs);
     $('wsSpeakBtn').addEventListener('click', () => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      nextPlayTime = 0;
+      const text = $('ttsText').value.trim();
+      if (!text) {
+        setStatus('Digite um texto antes de falar via WS.', 'error');
+        logWs('Texto vazio: digite algo antes de enviar tts.speak.');
+        return;
+      }
+      stopScheduledAudio();
       ws.send(JSON.stringify({
         type: 'tts.speak',
         utterance_id: 'pg-' + Date.now(),
-        text: $('ttsText').value.trim(),
+        text,
         voice: buildVoiceSpec(),
         flush: true
       }));
     });
     $('wsCancelBtn').addEventListener('click', () => {
+      stopScheduledAudio();
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       ws.send(JSON.stringify({ type: 'tts.cancel' }));
     });
@@ -864,6 +1014,27 @@
     $('commitBtn').addEventListener('click', () => {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       ws.send(JSON.stringify({ type: 'stt.commit' }));
+    });
+
+    window.addEventListener('pagehide', () => {
+      if (tokenReloadTimer) {
+        clearTimeout(tokenReloadTimer);
+        tokenReloadTimer = null;
+      }
+      stopMic();
+      stopScheduledAudio();
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+        ws = null;
+      }
+      if (audioCtx) {
+        audioCtx.close().catch(() => {});
+        audioCtx = null;
+      }
+      if (currentBlobUrl) {
+        URL.revokeObjectURL(currentBlobUrl);
+        currentBlobUrl = null;
+      }
     });
 
     populateVoicesForEngine();

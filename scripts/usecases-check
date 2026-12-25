@@ -15,6 +15,11 @@ REQS_PATH = ROOT / "docs" / "internal" / "requirements.md"
 UC_DIR = ROOT / "docs" / "internal" / "use-cases"
 
 UC_ID_RE = re.compile(r"\bUC-[a-z0-9-]+-\d{2}\b")
+REQ_DECL_RE = re.compile(
+    r"^\|\s*`((?:FR-[a-z0-9-]+-\d{2}|BR-[a-z0-9-]+-\d{2}|NFR-\d{2}))`\s*\|",
+    re.MULTILINE,
+)
+REQ_ID_RE = re.compile(r"\b(?:FR|BR|NFR)-[A-Za-z0-9-]+\b")
 GAP_HEADING_RE = re.compile(r"^###\s+(G-\d{2})\b", re.MULTILINE)
 MERMAID_BLOCK_RE = re.compile(r"```mermaid\n(.*?)\n```", re.DOTALL)
 PARTICIPANT_RE = re.compile(r"^\s*participant\s+(\S+)(?:\s+as\s+(.+))?$")
@@ -92,6 +97,22 @@ def parse_declared_roles() -> list[str]:
     return [r.strip() for r in match.group(1).split(",") if r.strip()]
 
 
+def parse_declared_requirements() -> tuple[set[str], list[str]]:
+    errors: list[str] = []
+    if not REQS_PATH.exists():
+        return set(), [f"Missing {REQS_PATH}"]
+    text = REQS_PATH.read_text(encoding="utf-8")
+    declared: set[str] = set()
+    for match in REQ_DECL_RE.finditer(text):
+        req_id = match.group(1)
+        if req_id in declared:
+            errors.append(f"{REQS_PATH}: duplicate requirement ID {req_id}")
+        declared.add(req_id)
+    if not declared:
+        errors.append(f"{REQS_PATH}: no requirement IDs declared")
+    return declared, errors
+
+
 def validate_diagrams(path: Path, body: str, declared_uc_ids: set[str], roles: list[str]) -> list[str]:
     errors: list[str] = []
     blocks = MERMAID_BLOCK_RE.findall(body)
@@ -160,6 +181,9 @@ def main() -> int:
     if not roles:
         errors.append(f"{ARCH_PATH}: missing '<!-- ROLES: ... -->' declaration")
 
+    declared_reqs, req_errors = parse_declared_requirements()
+    errors.extend(req_errors)
+
     gap_ucs, gap_errors = parse_open_gaps()
     errors.extend(gap_errors)
 
@@ -201,6 +225,15 @@ def main() -> int:
         # Ensure no gap notes/tables inside UC docs
         if re.search(r"\bG-\d{2}\b", body):
             errors.append(f"{uc_file}: gap IDs must live only in docs/gaps.md, not in use-case files")
+
+        # Ensure every cited requirement ID is declared in docs/internal/requirements.md
+        if declared_reqs:
+            for req_id in sorted(set(REQ_ID_RE.findall(body))):
+                if req_id not in declared_reqs:
+                    errors.append(
+                        f"{uc_file}: references unknown requirement ID {req_id} "
+                        f"(not declared in {REQS_PATH.name})"
+                    )
 
         errors.extend(validate_diagrams(uc_file, body, set(uc_map.keys()), roles))
 

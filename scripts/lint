@@ -1,19 +1,74 @@
 #!/usr/bin/env python3
 """Fail when Rust sources are unformatted, clippy warns, or cargo-deny fails."""
 
+from __future__ import annotations
+
+import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
-commands = [
-    ["cargo", "fmt", "--all", "--", "--check"],
-    ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
-]
+ROOT = Path(__file__).resolve().parent.parent
 
-if shutil.which("cargo-deny"):
-    commands.append(["cargo-deny", "--offline", "check", "licenses", "bans", "sources"])
 
-for command in commands:
-    status = subprocess.run(command).returncode
-    if status:
-        sys.exit(status)
+def resolve_cargo_deny() -> str | None:
+    direct = shutil.which("cargo-deny")
+    if direct:
+        return direct
+
+    mise = shutil.which("mise")
+    if mise:
+        probe = subprocess.run(
+            [mise, "which", "cargo-deny"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        candidate = probe.stdout.strip()
+        if probe.returncode == 0 and candidate and Path(candidate).is_file():
+            return candidate
+
+    return None
+
+
+def main() -> int:
+    commands: list[list[str]] = [
+        ["cargo", "fmt", "--all", "--", "--check"],
+        ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+    ]
+
+    cargo_deny = resolve_cargo_deny()
+    if cargo_deny:
+        commands.append(
+            [cargo_deny, "--offline", "check", "licenses", "bans", "sources"]
+        )
+    else:
+        allow_missing = os.environ.get("INTERPRETE_ALLOW_NO_CARGO_DENY") == "1"
+        require_deny = os.environ.get("INTERPRETE_REQUIRE_CARGO_DENY") == "1" or (
+            bool(os.environ.get("CI")) and not allow_missing
+        )
+        if require_deny:
+            print(
+                "ERROR: cargo-deny not found on PATH or via mise; run 'mise install'.",
+                file=sys.stderr,
+            )
+            return 1
+        if not allow_missing:
+            print(
+                "WARNING: cargo-deny not found; skipping license/ban/source checks. "
+                "Run 'mise install' (or set INTERPRETE_REQUIRE_CARGO_DENY=1 to fail).",
+                file=sys.stderr,
+            )
+
+    for command in commands:
+        status = subprocess.run(command, cwd=ROOT, check=False).returncode
+        if status:
+            return status
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

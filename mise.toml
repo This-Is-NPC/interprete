@@ -1,6 +1,7 @@
 [tools]
 rust = { version = "1.100.1", components = "rustfmt,clippy,llvm-tools" }
 "aqua:EmbarkStudios/cargo-deny" = "0.22.1"
+"github:taiki-e/cargo-llvm-cov" = "0.6.21"
 
 [env]
 RUST_BACKTRACE = "1"
@@ -34,11 +35,11 @@ sources = ["docs/gaps.md", "docs/internal/architecture.md", "docs/internal/requi
 
 [tasks.check]
 description = "Run lint, tests, docs link checks, and use-case validation"
-depends = ["lint", "test", "docs:check", "usecases-check"]
+run = "scripts/check"
 
 [tasks.build]
 description = "Build release binary"
-run = "cargo build --release --locked"
+run = "scripts/build"
 
 [tasks.clean]
 description = "Reclaim Rust target disk space (incremental caches, docs, and old artifacts)"

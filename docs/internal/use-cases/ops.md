@@ -14,7 +14,7 @@ use_cases:
 - **Trigger:** Consumer opens `GET /` or calls `GET /health`, `GET /v1/capabilities`, or `GET /v1/models`, or Operator runs `interprete doctor`.
 - **Preconditions:** For HTTP endpoints, daemon is running and caller supplies Bearer token if bound to a non-loopback address.
 - **Main success scenario:**
-  1. Driving Adapter validates optional Bearer token (`auth::bearer_auth`) and routes request to `HealthService`.
+  1. Driving Adapter validates optional Bearer token and loopback Host/Origin guards (`auth::security_middleware`) and routes request to `HealthService`.
   2. `HealthService` queries `ModelService` for installed/loaded model states and active session counters.
   3. `HealthService` reads process RSS, CPU SIMD capability flags, and ONNX Runtime shared library availability (`doctor`).
   4. Driving Adapter returns JSON payload or formatted CLI diagnostics report.

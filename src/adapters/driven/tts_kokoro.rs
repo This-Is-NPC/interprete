@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -7,14 +8,15 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use crate::adapters::driven::kokoro_g2p::{
-    STYLE_DIM, VoiceBank, infer_language_from_voice_id, tokenize_chunks,
+    STYLE_DIM, VoiceBank, base_voices_from_names, infer_language_from_voice_id,
+    list_voice_names_from_npz, tokenize_chunks,
 };
 use crate::adapters::driven::ort_runtime::OrtRuntime;
+use crate::adapters::driven::tts_common::{sanitize_pcm_samples, validate_speed};
 use crate::application::ports::{SynthesisOutput, TtsEngine};
 use crate::domain::error::DomainError;
 use crate::domain::voice::{
-    BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceBlend, VoiceSpec, blend_vectors,
-    builtin_base_voices,
+    BaseVoiceInfo, TtsEngineKind, VoiceBlend, VoiceSpec, blend_vectors, builtin_base_voices,
 };
 
 pub const KOKORO_MODEL_ID: &str = "kokoro-82m-onnx";
@@ -39,7 +41,8 @@ struct KokoroLoaded {
 pub struct KokoroTtsEngine {
     model_dir: PathBuf,
     runtime: OrtRuntime,
-    loaded: Arc<Mutex<Option<KokoroLoaded>>>,
+    session: Arc<Mutex<Option<KokoroLoaded>>>,
+    loaded: Arc<AtomicBool>,
     cached_voice_list: Mutex<Option<Vec<BaseVoiceInfo>>>,
 }
 
@@ -48,13 +51,15 @@ impl KokoroTtsEngine {
         Self {
             model_dir,
             runtime,
-            loaded: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(None)),
+            loaded: Arc::new(AtomicBool::new(false)),
             cached_voice_list: Mutex::new(None),
         }
     }
 
     fn load_into_slot(
         slot: &mut Option<KokoroLoaded>,
+        loaded: &AtomicBool,
         model_dir: &Path,
         runtime: &OrtRuntime,
     ) -> Result<(), DomainError> {
@@ -84,6 +89,7 @@ impl KokoroTtsEngine {
             voices,
             input_names,
         });
+        loaded.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -120,6 +126,26 @@ fn detect_input_names(session: &Session) -> KokoroInputNames {
         style,
         speed,
     }
+}
+
+/// Picks the blend component with the highest weight (first component wins ties) for language
+/// inference when no explicit `language_override` is supplied.
+fn primary_voice_for_language(blend: &VoiceBlend) -> &str {
+    let mut best: Option<(&str, f32)> = None;
+    for comp in &blend.components {
+        if best.is_none_or(|(_, best_weight)| comp.weight > best_weight) {
+            best = Some((comp.voice.as_str(), comp.weight));
+        }
+    }
+    best.map_or("pm_alex", |(voice, _)| voice)
+}
+
+fn resolve_synthesis_language(blend: &VoiceBlend, language_override: Option<&str>) -> String {
+    language_override
+        .map(str::trim)
+        .filter(|lang| !lang.is_empty())
+        .unwrap_or_else(|| infer_language_from_voice_id(primary_voice_for_language(blend)))
+        .to_string()
 }
 
 /// Resolves and blends the 256-dim style vector for a chunk of length `token_count`
@@ -191,13 +217,7 @@ fn run_kokoro_chunks(
             DomainError::RuntimeUnavailable(format!("kokoro audio tensor extraction failed: {err}"))
         })?;
 
-        samples.reserve(audio_slice.len());
-        samples.extend(
-            audio_slice
-                .iter()
-                .copied()
-                .map(|s| if s.is_finite() { s } else { 0.0 }),
-        );
+        samples.extend(sanitize_pcm_samples(audio_slice));
     }
 
     Ok(samples)
@@ -214,12 +234,15 @@ impl TtsEngine for KokoroTtsEngine {
     }
 
     fn is_loaded(&self) -> bool {
-        self.loaded.lock().is_ok_and(|g| g.is_some())
+        self.loaded.load(Ordering::Acquire)
     }
 
     fn unload(&self) {
-        if let Ok(mut guard) = self.loaded.lock() {
+        if let Ok(mut guard) = self.session.lock() {
             *guard = None;
+            self.loaded.store(false, Ordering::Release);
+        } else {
+            self.loaded.store(false, Ordering::Release);
         }
         if let Ok(mut guard) = self.cached_voice_list.lock() {
             *guard = None;
@@ -227,12 +250,6 @@ impl TtsEngine for KokoroTtsEngine {
     }
 
     fn list_base_voices(&self) -> Vec<BaseVoiceInfo> {
-        if let Ok(guard) = self.loaded.lock()
-            && let Some(loaded) = guard.as_ref()
-        {
-            return loaded.voices.list_base_voices();
-        }
-
         if let Ok(guard) = self.cached_voice_list.lock()
             && let Some(cached) = guard.as_ref()
         {
@@ -241,9 +258,9 @@ impl TtsEngine for KokoroTtsEngine {
 
         let voices_path = self.model_dir.join(KOKORO_VOICES_FILE);
         if voices_path.exists()
-            && let Ok(bank) = VoiceBank::from_file(&voices_path)
+            && let Ok(names) = list_voice_names_from_npz(&voices_path)
         {
-            let list = bank.list_base_voices();
+            let list = base_voices_from_names(names);
             if let Ok(mut guard) = self.cached_voice_list.lock() {
                 *guard = Some(list.clone());
             }
@@ -265,38 +282,26 @@ impl TtsEngine for KokoroTtsEngine {
     ) -> Result<SynthesisOutput, DomainError> {
         voice.validate()?;
         let blend = voice.resolved_blend()?;
-
-        let speed = speed_override.unwrap_or(voice.prosody.speed);
-        if !speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            return Err(DomainError::Validation(format!(
-                "speed must be within {MIN_SPEED}..={MAX_SPEED}"
-            )));
-        }
-
-        let primary_voice = blend
-            .components
-            .first()
-            .map_or("pm_alex", |c| c.voice.as_str());
-        let language = language_override
-            .map(str::trim)
-            .filter(|lang| !lang.is_empty())
-            .unwrap_or_else(|| infer_language_from_voice_id(primary_voice))
-            .to_string();
+        let speed = validate_speed(speed_override.unwrap_or(voice.prosody.speed))?;
+        let language = resolve_synthesis_language(&blend, language_override);
 
         let text_owned = text.to_string();
-        let loaded_arc = Arc::clone(&self.loaded);
+        let session_arc = Arc::clone(&self.session);
+        let loaded_flag = Arc::clone(&self.loaded);
         let model_dir = self.model_dir.clone();
         let runtime = self.runtime.clone();
 
         let samples = tokio::task::spawn_blocking(move || {
-            let mut guard = loaded_arc
-                .lock()
-                .map_err(|_| DomainError::Internal("kokoro session lock poisoned".into()))?;
-            Self::load_into_slot(&mut guard, &model_dir, &runtime)?;
+            // Run G2P/tokenization before acquiring the ONNX session mutex so espeak-ng/G2P
+            // never stalls inference or concurrent status checks.
             let chunks = tokenize_chunks(&text_owned, &language);
             if chunks.is_empty() {
                 return Ok(Vec::new());
             }
+            let mut guard = session_arc
+                .lock()
+                .map_err(|_| DomainError::Internal("kokoro session lock poisoned".into()))?;
+            Self::load_into_slot(&mut guard, &loaded_flag, &model_dir, &runtime)?;
             let loaded = guard.as_mut().ok_or_else(|| {
                 DomainError::Internal("kokoro session unexpectedly unloaded".into())
             })?;
@@ -391,6 +396,71 @@ mod tests {
         assert_eq!(dynamic[0].language, "ja");
         assert_eq!(dynamic[1].id, "pm_santa");
         assert_eq!(dynamic[1].language, "pt-BR");
+
+        // Unloading invalidates the cached voice list so subsequent changes are picked up.
+        let npz2 = build_npz(&[(
+            "ff_siwis",
+            &[2, STYLE_DIM],
+            vec![0.3_f32; 2 * STYLE_DIM],
+            false,
+        )]);
+        std::fs::write(dir.path().join(KOKORO_VOICES_FILE), npz2).expect("overwrite voices.bin");
+        assert_eq!(engine.list_base_voices().len(), 2);
+        engine.unload();
+        let refreshed = engine.list_base_voices();
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].id, "ff_siwis");
+        assert_eq!(refreshed[0].language, "fr");
+    }
+
+    #[test]
+    fn blend_language_inference_uses_highest_weight_component() {
+        let blend = VoiceBlend {
+            method: BlendMethod::Slerp,
+            components: vec![
+                BlendComponent {
+                    voice: "af_heart".into(),
+                    weight: 0.2,
+                },
+                BlendComponent {
+                    voice: "pm_alex".into(),
+                    weight: 0.8,
+                },
+            ],
+        };
+        assert_eq!(resolve_synthesis_language(&blend, None), "pt-BR");
+        assert_eq!(resolve_synthesis_language(&blend, Some("  ")), "pt-BR");
+        assert_eq!(resolve_synthesis_language(&blend, Some("fr")), "fr");
+
+        let tie_blend = VoiceBlend {
+            method: BlendMethod::Linear,
+            components: vec![
+                BlendComponent {
+                    voice: "jf_alpha".into(),
+                    weight: 0.5,
+                },
+                BlendComponent {
+                    voice: "pm_alex".into(),
+                    weight: 0.5,
+                },
+            ],
+        };
+        assert_eq!(resolve_synthesis_language(&tie_blend, None), "ja");
+    }
+
+    #[test]
+    fn is_loaded_is_lock_free_while_session_mutex_is_held() {
+        let dir = tempdir().expect("tempdir");
+        let runtime = OrtRuntime::new(1, None);
+        let engine = KokoroTtsEngine::new(dir.path().to_path_buf(), runtime);
+
+        // Hold the session mutex on the current thread; if `is_loaded()` attempted to lock the
+        // mutex, this call would deadlock immediately.
+        let _guard = engine.session.lock().expect("lock session");
+        assert!(!engine.is_loaded());
+
+        engine.loaded.store(true, Ordering::Release);
+        assert!(engine.is_loaded());
     }
 
     #[tokio::test]

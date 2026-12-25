@@ -189,12 +189,49 @@ pub fn discover_onnxruntime_dylib() -> Option<String> {
 
     if let Ok(home) = std::env::var("HOME") {
         let uv_cache = PathBuf::from(home).join(".cache/uv/archive-v0");
+        if let Some(found) = find_ort_in_uv_archive(&uv_cache) {
+            return Some(found.to_string_lossy().into_owned());
+        }
         let mut remaining_dirs = MAX_ORT_SCAN_DIRS;
         if let Some(found) = find_ort_in_dir(&uv_cache, 5, &mut remaining_dirs) {
             return Some(found.to_string_lossy().into_owned());
         }
     }
     None
+}
+
+/// Fast targeted scan of `uv` wheel archive cache (`<hash>/onnxruntime/capi/libonnxruntime.*`)
+/// so large caches (1000+ unrelated wheels) never miss ONNX Runtime or waste budget recursing.
+fn find_ort_in_uv_archive(uv_cache: &Path) -> Option<PathBuf> {
+    if !uv_cache.is_dir() {
+        return None;
+    }
+    let mut best: Option<(String, PathBuf)> = None;
+    for entry in std::fs::read_dir(uv_cache).ok()?.flatten() {
+        let capi_dir = entry.path().join("onnxruntime/capi");
+        if !capi_dir.is_dir() {
+            continue;
+        }
+        let Ok(capi_entries) = std::fs::read_dir(&capi_dir) else {
+            continue;
+        };
+        for file in capi_entries.flatten() {
+            let path = file.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with("libonnxruntime.so") || name.starts_with("libonnxruntime.dylib") {
+                let candidate_key = name.to_string();
+                if best.as_ref().is_none_or(|(k, _)| candidate_key > *k) {
+                    best = Some((candidate_key, path));
+                }
+            }
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 fn find_ort_in_dir(dir: &Path, depth: usize, remaining_dirs: &mut usize) -> Option<PathBuf> {

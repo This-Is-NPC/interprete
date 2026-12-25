@@ -6,10 +6,15 @@ Intérprete runs locally or self-hosted as a single binary daemon over a Unix do
 
 ## Key Capabilities
 
-- **Multi-Engine Stateless TTS:** Default `pt-BR` synthesis via **Supertonic 2** (`supertonic-2-onnx`, 44.1 kHz, voices `M1`–`M5` and `F1`–`F5`), expressive zero-shot cloning via **Pocket TTS Português INT8** (`pocket-tts-onnx`, `default_pt` + inline `reference_audio_b64`), lightweight synthesis via **Piper pt-BR** (`piper-pt-br-faber`, `faber` & `cadu`), and multilingual **Kokoro-82M** (`kokoro-82m-onnx`). Consumers store voice presets and send either an OpenAI-compatible base voice name (`"M1"`, `"faber"`, `"pm_alex"`) or an inline `VoiceSpec` with SLERP/linear style blending, prosody (`speed`, `gain_db`), and radio DSP filters (`codec_subtle`, `codec_tactical`). `GET /v1/voices` exposes a read-only catalog of built-in base voices.
-- **OpenAI-Compatible Audio API:** `POST /v1/audio/transcriptions` and streaming `POST /v1/audio/speech` (`pcm`, `wav`, `opus`).
-- **Real-Time Full-Duplex WebSocket (`WS /v1/realtime`):** Multiplexed JSON control events and binary **PCM16** or **Opus** frames with Silero VAD endpointing, incremental sentence chunking, and `< 50 ms` barge-in cancellation (`tts.cancel`).
-- **CPU-First ONNX Runtime:** Lazy model loading, SHA-256 verified downloads via CLI or `POST /v1/models/{id}/pull`, idle eviction, and bounded STT/TTS concurrency.
+- **Multi-Engine Stateless TTS:**
+  - **Supertonic 2** (`supertonic-2-onnx`, default `pt-BR` engine, 44.1 kHz, built-in voices `M1`–`M5` and `F1`–`F5`)
+  - **Pocket TTS Português INT8** (`pocket-tts-onnx`, 24 kHz, 10 built-in `pt-BR` voices: `default_pt`, `alba`, `announcer`, `bruno`, `rafael`, `diego`, `clara`, `sofia`, `helena`, `luiza`, plus inline `reference_audio_b64` zero-shot cloning)
+  - **Piper pt-BR** (`piper-pt-br-faber`, 22.05 kHz, lightweight `faber` and `cadu` medium voices)
+  - **Kokoro-82M** (`kokoro-82m-onnx`, 24 kHz, multilingual voices including `pm_alex`, `pf_dora`, `pm_santa`, `am_michael`, `af_heart`)
+  - Consumers store voice presets and send either an OpenAI-compatible base voice name (`"M1"`, `"default_pt"`, `"faber"`, `"pm_alex"`) or an inline `VoiceSpec` with SLERP/linear style blending (Supertonic 2 and Kokoro-82M), prosody (`speed`, `gain_db`), and radio DSP filters (`codec_subtle`, `codec_tactical`). `GET /v1/voices` exposes a read-only catalog of built-in base voices.
+- **OpenAI-Compatible Audio API:** `POST /v1/audio/transcriptions` (`wav`, `pcm`, `opus`) and `POST /v1/audio/speech` (synthesizes and returns complete `wav`, `pcm`, or `opus` audio with adaptive `250 ms` leading / `120 ms` trailing silence margins).
+- **Real-Time Full-Duplex WebSocket (`WS /v1/realtime`):** Multiplexed JSON control events and binary **PCM16** or **Opus** frames with per-session Silero VAD endpointing, incremental low-latency TTS sentence streaming, and `< 50 ms` barge-in cancellation (`tts.cancel`).
+- **CPU-First ONNX Runtime:** Lazy model loading, HTTPS SHA-256 verified downloads via CLI or `POST /v1/models/{id}/pull`, lease-aware idle eviction, and bounded STT/TTS/WebSocket concurrency.
 
 ## Quick Start
 
@@ -23,9 +28,10 @@ interprete models pull silero-vad
 interprete models pull supertonic-2-onnx
 interprete models pull parakeet-tdt-0.6b-v3-int8
 
-# List built-in base voices or synthesize directly to a file
+# List built-in base voices or synthesize to a file or stdout (`--voice` defaults to `defaults.tts_voice`)
 interprete voices list --language pt-BR
 interprete speak --text "Canal pronto." --voice M1 --output out.wav
+interprete speak --text "Canal pronto." --format wav --output - > out.wav
 
 # Start the daemon on the default Unix domain socket
 interprete serve
@@ -36,7 +42,7 @@ interprete serve --listen 127.0.0.1:7740
 
 ## Interface Overview
 
-- **Built-in Web Playground:** `GET /` (simplified offline Portuguese UI to pick a voice model and voice, download missing models in 1 click via `POST /v1/models/{id}/pull`, listen immediately, and expand optional advanced/WebSocket panels)
+- **Built-in Web Playground:** `GET /` (offline Portuguese UI with `CSP` and `X-Frame-Options: DENY` headers to pick an engine and voice, download missing models via `POST /v1/models/{id}/pull`, synthesize audio, and inspect WebSocket streaming)
 - **System & Models:** `GET /health`, `GET /v1/capabilities`, `GET /v1/models`, `POST /v1/models/{id}/pull`
 - **Built-In Base Voices (read-only):** `GET /v1/voices`
 - **OpenAI-Compatible Audio:** `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`
@@ -44,8 +50,8 @@ interprete serve --listen 127.0.0.1:7740
 
 ## Requirements & Limits
 
-- **Runtime:** Linux x86_64 or ARM64 CPU (AVX2/AVX-512/NEON recommended), `libopus`, and ONNX Runtime shared library (`ORT_DYLIB_PATH` or system `libonnxruntime.so`) for live neural inference.
-- **Privacy & Security:** 100% offline inference after model download, zero telemetry, zero disk persistence of audio or voice presets, Unix socket or loopback bind by default, and mandatory Bearer token authentication on non-loopback TCP binds.
+- **Runtime:** Linux x86_64 or ARM64 CPU (AVX2/AVX-512/NEON recommended), `libopus`, and ONNX Runtime shared library (`ORT_DYLIB_PATH` or auto-discovered `libonnxruntime.so`) for live neural inference.
+- **Privacy & Security:** 100% offline inference after model download, zero telemetry, zero disk persistence of audio or voice presets, Unix socket (`0600` in a `0700` directory) or loopback TCP with `Host`/`Origin` protection by default, and mandatory Bearer token authentication on non-loopback TCP binds.
 
 ## Documentation
 

@@ -84,3 +84,103 @@ fn cli_doctor_models_and_voices_list() {
     assert!(pt_json.as_array().unwrap().len() >= 3);
     assert!(!dir.path().join("voices").exists());
 }
+
+#[test]
+fn cli_serve_refuses_non_loopback_without_auth_token() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .env_remove("INTERPRETE_AUTH_TOKEN")
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "serve",
+            "--listen",
+            "0.0.0.0:0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("UNAUTHORIZED") || stderr.contains("auth_token"),
+        "expected auth_token refusal in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_serve_rejects_conflicting_listen_and_socket_flags() {
+    let out = Command::new(bin())
+        .env_remove("INTERPRETE_SOCKET")
+        .env_remove("INTERPRETE_LISTEN")
+        .args([
+            "serve",
+            "--listen",
+            "127.0.0.1:0",
+            "--socket",
+            "/tmp/x.sock",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("--socket"),
+        "expected clap conflict message in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_models_remove_unknown_exits_nonzero() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "models",
+            "remove",
+            "unknown-model",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("NOT_FOUND"),
+        "expected NOT_FOUND in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_speak_requires_output_flag() {
+    let dir = TempDir::new().unwrap();
+    let out = Command::new(bin())
+        .args([
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "speak",
+            "--text",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--output"),
+        "expected clear --output error in stderr, got: {stderr}"
+    );
+}
+
+#[test]
+fn cli_missing_config_file_exits_nonzero() {
+    let out = Command::new(bin())
+        .args(["--config", "/nonexistent/interprete.toml", "doctor"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("VALIDATION_ERROR") && stderr.contains("cannot read config"),
+        "expected config read error in stderr, got: {stderr}"
+    );
+}

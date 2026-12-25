@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-./scripts/usecases-check --strict-clean
-./scripts/check
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+USECASES_STRICT_CLEAN=1 exec ./scripts/check
