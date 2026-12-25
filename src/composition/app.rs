@@ -10,6 +10,7 @@ use crate::adapters::driven::model_cache::FsModelCache;
 use crate::adapters::driven::opus_codec::LibOpusCodec;
 use crate::adapters::driven::ort_runtime::{LocalSystemDiagnostics, OrtRuntime};
 use crate::adapters::driven::stt_parakeet::{PARAKEET_MODEL_ID, ParakeetSttEngine};
+use crate::adapters::driven::stt_whisper::{WHISPER_MODEL_ID, WhisperSttEngine};
 use crate::adapters::driven::tts_kokoro::{KOKORO_MODEL_ID, KokoroTtsEngine};
 use crate::adapters::driven::tts_piper::{PIPER_MODEL_ID, PiperTtsEngine};
 use crate::adapters::driven::tts_pocket::{POCKET_TTS_MODEL_ID, PocketTtsEngine};
@@ -55,6 +56,13 @@ impl AppContainer {
             PARAKEET_MODEL_ID.to_string(),
             Arc::new(ParakeetSttEngine::new(
                 model_repo.model_dir(PARAKEET_MODEL_ID),
+                ort_runtime.clone(),
+            )),
+        );
+        stt_engines.insert(
+            WHISPER_MODEL_ID.to_string(),
+            Arc::new(WhisperSttEngine::new(
+                model_repo.model_dir(WHISPER_MODEL_ID),
                 ort_runtime.clone(),
             )),
         );

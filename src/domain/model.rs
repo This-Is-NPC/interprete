@@ -362,9 +362,37 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
             kind: ModelKind::Stt,
             engine: ModelEngine::Whisper,
             license: "MIT".into(),
-            size_mb: 250,
-            languages: vec!["pt-BR".into(), "en-US".into(), "multilingual".into()],
-            artifacts: vec![],
+            size_mb: 240,
+            languages: vec![
+                "pt-BR".into(),
+                "pt".into(),
+                "en-US".into(),
+                "es".into(),
+                "fr".into(),
+                "multilingual".into(),
+            ],
+            artifacts: vec![
+                ModelArtifact {
+                    filename: "encoder_model_int8.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-small/resolve/main/onnx/encoder_model_int8.onnx".into(),
+                    sha256: "2601c9eb2d345c5916d4576d36f663a7c96589740fb2273828c48c3fc2c7db75".into(),
+                },
+                ModelArtifact {
+                    filename: "decoder_model_merged_int8.onnx".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-small/resolve/main/onnx/decoder_model_merged_int8.onnx".into(),
+                    sha256: "ec07c3cbb64172c39791e26ee870a65ac22b458c36722bfe2776b3dbf741e0c9".into(),
+                },
+                ModelArtifact {
+                    filename: "tokenizer.json".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-small/resolve/main/tokenizer.json".into(),
+                    sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566".into(),
+                },
+                ModelArtifact {
+                    filename: "config.json".into(),
+                    url: "https://huggingface.co/onnx-community/whisper-small/resolve/main/config.json".into(),
+                    sha256: "457854d452f17661e197d74aee12b8e74fb75ba30ebfaa7426d0d61ea1e08a18".into(),
+                },
+            ],
         },
     ]
 }

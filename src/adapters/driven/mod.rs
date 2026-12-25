@@ -6,6 +6,7 @@ pub mod ort_runtime;
 pub mod parakeet_mel;
 pub mod pocket_tokenizer;
 pub mod stt_parakeet;
+pub mod stt_whisper;
 pub mod tts_common;
 pub mod tts_kokoro;
 pub mod tts_piper;

@@ -732,23 +732,60 @@ async fn unauthenticated_host_and_origin_guards_block_rebinding_csrf_and_cswsh()
 }
 
 #[tokio::test]
-async fn pull_unconfigured_whisper_model_returns_400_validation_error() {
-    let (app, _dir) = common::build_test_app(None, 0);
+async fn whisper_model_is_registered_in_production_container_and_catalog() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.storage.data_dir = Some(dir.path().to_path_buf());
+    cfg.server.auth_token = None;
+
+    let app = AppContainer::build(cfg);
     let router = build_router(app.http_state());
 
-    let resp = router
+    let models_resp = router
+        .clone()
         .oneshot(
             Request::builder()
-                .method(Method::POST)
-                .uri("/v1/models/whisper-small-int8/pull")
+                .uri("/v1/models")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let err = body_json(resp.into_body()).await;
-    assert_eq!(err["error"]["code"], "VALIDATION_ERROR");
+    assert_eq!(models_resp.status(), StatusCode::OK);
+    let models_json = body_json(models_resp.into_body()).await;
+    let whisper = models_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "whisper-small-int8")
+        .expect("whisper-small-int8 should be present in /v1/models");
+    assert_eq!(whisper["kind"], "stt");
+    assert_eq!(whisper["engine"], "whisper");
+    assert_eq!(whisper["size_mb"], 240);
+    assert_eq!(whisper["installed"], false);
+    assert_eq!(whisper["loaded"], false);
+
+    let cap_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/v1/capabilities")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cap_resp.status(), StatusCode::OK);
+    let cap = body_json(cap_resp.into_body()).await;
+    let engines: Vec<&str> = cap["engines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        engines.contains(&"whisper"),
+        "expected 'whisper' in registered production engines: {engines:?}"
+    );
 }
 
 #[tokio::test]

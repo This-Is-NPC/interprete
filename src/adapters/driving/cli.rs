@@ -94,6 +94,17 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Benchmark installed ONNX TTS, STT, and VAD engines on CPU
+    Bench {
+        /// Number of measured warm iterations per engine
+        #[arg(long, default_value_t = 3)]
+        iterations: usize,
+
+        /// Print machine-readable JSON benchmark report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -185,5 +196,27 @@ mod tests {
             "-",
         ]);
         assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn bench_parses_default_and_custom_flags() {
+        let cli = Cli::try_parse_from(["interprete", "bench"]).unwrap();
+        match cli.command {
+            Commands::Bench { iterations, json } => {
+                assert_eq!(iterations, 3);
+                assert!(!json);
+            }
+            _ => panic!("expected Bench command"),
+        }
+
+        let cli_custom =
+            Cli::try_parse_from(["interprete", "bench", "--iterations", "5", "--json"]).unwrap();
+        match cli_custom.command {
+            Commands::Bench { iterations, json } => {
+                assert_eq!(iterations, 5);
+                assert!(json);
+            }
+            _ => panic!("expected Bench command"),
+        }
     }
 }

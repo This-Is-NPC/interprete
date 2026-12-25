@@ -41,6 +41,10 @@ run = "scripts/check"
 description = "Build release binary"
 run = "scripts/build"
 
+[tasks.bench]
+description = "Run live CPU latency and RTF benchmarks across installed ONNX engines"
+run = "./scripts/bench"
+
 [tasks.clean]
 description = "Reclaim Rust target disk space (incremental caches, docs, and old artifacts)"
 run = "scripts/clean"
