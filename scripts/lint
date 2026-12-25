@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""Fail when Rust sources are unformatted, clippy warns, or cargo-deny fails."""
+
+import shutil
+import subprocess
+import sys
+
+commands = [
+    ["cargo", "fmt", "--all", "--", "--check"],
+    ["cargo", "clippy", "--all-targets", "--locked", "--", "-D", "warnings"],
+]
+
+if shutil.which("cargo-deny"):
+    commands.append(["cargo-deny", "--offline", "check", "licenses", "bans", "sources"])
+
+for command in commands:
+    status = subprocess.run(command).returncode
+    if status:
+        sys.exit(status)

@@ -1,0 +1,12 @@
+/target
+Cargo.lock.bak
+*.sock
+*.wav
+*.pcm
+*.opus
+*.onnx
+*.bin
+.env
+.env.*
+!.env.example
+.DS_Store

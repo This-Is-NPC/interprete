@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""Format the Rust sources."""
+
+import subprocess
+import sys
+
+sys.exit(subprocess.run(["cargo", "fmt", "--all"]).returncode)

@@ -1,0 +1,49 @@
+[tools]
+rust = { version = "1.100.1", components = "rustfmt,clippy,llvm-tools" }
+"aqua:EmbarkStudios/cargo-deny" = "0.22.1"
+
+[env]
+RUST_BACKTRACE = "1"
+CARGO_TERM_COLOR = "always"
+
+[tasks.format]
+description = "Format Rust source code"
+run = "scripts/format"
+
+[tasks.lint]
+description = "Run rustfmt, clippy (-D warnings), and cargo-deny static checks"
+run = "scripts/lint"
+
+[tasks.test]
+description = "Run unit and integration tests"
+run = "scripts/test"
+
+[tasks.coverage]
+description = "Measure test coverage per file with cargo-llvm-cov"
+run = "scripts/coverage"
+
+[tasks."docs:check"]
+description = "Verify relative links and heading anchors across README.md and docs/"
+run = "scripts/docs-check"
+sources = ["README.md", "docs/**/*.md"]
+
+[tasks.usecases-check]
+description = "Validate use-case frontmatter, gap references, dirty flags, and Mermaid diagrams"
+run = "scripts/usecases-check"
+sources = ["docs/gaps.md", "docs/internal/architecture.md", "docs/internal/requirements.md", "docs/internal/use-cases/*.md"]
+
+[tasks.check]
+description = "Run lint, tests, docs link checks, and use-case validation"
+depends = ["lint", "test", "docs:check", "usecases-check"]
+
+[tasks.build]
+description = "Build release binary"
+run = "cargo build --release --locked"
+
+[tasks.clean]
+description = "Reclaim Rust target disk space (incremental caches, docs, and old artifacts)"
+run = "scripts/clean"
+
+[tasks."hooks:install"]
+description = "Configure git hooks path to .githooks"
+run = "scripts/install-hooks"

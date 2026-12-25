@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Prune heavy incremental/doc caches by default; pass --all for full cargo clean.
+if [[ "${1:-}" == "--all" ]]; then
+  cargo clean
+  exit 0
+fi
+
+rm -rf target/debug/incremental target/release/incremental target/doc target/llvm-cov-target
+du -sh target 2>/dev/null || echo "target/ is clean"

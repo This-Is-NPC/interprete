@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Validate docs/gaps.md, docs/internal/use-cases/*.md frontmatter, dirty flags, and Mermaid diagrams."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GAPS_PATH = ROOT / "docs" / "gaps.md"
+ARCH_PATH = ROOT / "docs" / "internal" / "architecture.md"
+REQS_PATH = ROOT / "docs" / "internal" / "requirements.md"
+UC_DIR = ROOT / "docs" / "internal" / "use-cases"
+
+UC_ID_RE = re.compile(r"\bUC-[a-z0-9-]+-\d{2}\b")
+GAP_HEADING_RE = re.compile(r"^###\s+(G-\d{2})\b", re.MULTILINE)
+MERMAID_BLOCK_RE = re.compile(r"```mermaid\n(.*?)\n```", re.DOTALL)
+PARTICIPANT_RE = re.compile(r"^\s*participant\s+(\S+)(?:\s+as\s+(.+))?$")
+
+
+def parse_frontmatter(path: Path) -> tuple[dict[str, bool], str]:
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---\n"):
+        raise ValueError(f"{path}: missing YAML frontmatter")
+    end = text.find("\n---\n", 4)
+    if end == -1:
+        raise ValueError(f"{path}: unterminated YAML frontmatter")
+    fm_block = text[4:end]
+    body = text[end + 5 :]
+
+    use_cases: dict[str, bool] = {}
+    lines = fm_block.splitlines()
+    if not lines or lines[0].strip() != "use_cases:":
+        raise ValueError(f"{path}: frontmatter must start with 'use_cases:'")
+
+    current_uc: str | None = None
+    for raw in lines[1:]:
+        if not raw.strip():
+            continue
+        # Support either inline: "  UC-foo-01: {dirty: false}" or nested:
+        #   UC-foo-01:
+        #     dirty: false
+        inline = re.match(r"^\s{2}(UC-[a-z0-9-]+-\d{2}):\s*\{\s*dirty:\s*(true|false)\s*\}\s*$", raw)
+        if inline:
+            use_cases[inline.group(1)] = inline.group(2) == "true"
+            current_uc = None
+            continue
+        uc_key = re.match(r"^\s{2}(UC-[a-z0-9-]+-\d{2}):\s*$", raw)
+        if uc_key:
+            current_uc = uc_key.group(1)
+            continue
+        dirty_kv = re.match(r"^\s{4}dirty:\s*(true|false)\s*$", raw)
+        if dirty_kv and current_uc:
+            use_cases[current_uc] = dirty_kv.group(1) == "true"
+            current_uc = None
+            continue
+        raise ValueError(f"{path}: invalid frontmatter line: {raw!r}")
+
+    if not use_cases:
+        raise ValueError(f"{path}: frontmatter declares no use_cases")
+    return use_cases, body
+
+
+def parse_open_gaps() -> tuple[dict[str, set[str]], list[str]]:
+    errors: list[str] = []
+    if not GAPS_PATH.exists():
+        return {}, [f"Missing {GAPS_PATH}"]
+    text = GAPS_PATH.read_text(encoding="utf-8")
+    matches = list(GAP_HEADING_RE.finditer(text))
+    gap_ucs: dict[str, set[str]] = {}
+    for idx, match in enumerate(matches):
+        gap_id = match.group(1)
+        if gap_id in gap_ucs:
+            errors.append(f"{GAPS_PATH}: duplicate gap ID {gap_id}")
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+        section = text[start:end]
+        ucs = set(UC_ID_RE.findall(section))
+        gap_ucs[gap_id] = ucs
+    return gap_ucs, errors
+
+
+def parse_declared_roles() -> list[str]:
+    if not ARCH_PATH.exists():
+        return []
+    text = ARCH_PATH.read_text(encoding="utf-8")
+    match = re.search(r"<!--\s*ROLES:\s*([^>]+?)\s*-->", text)
+    if not match:
+        return []
+    return [r.strip() for r in match.group(1).split(",") if r.strip()]
+
+
+def validate_diagrams(path: Path, body: str, declared_uc_ids: set[str], roles: list[str]) -> list[str]:
+    errors: list[str] = []
+    blocks = MERMAID_BLOCK_RE.findall(body)
+    if len(blocks) < len(declared_uc_ids):
+        errors.append(
+            f"{path}: expected at least {len(declared_uc_ids)} Mermaid sequence diagrams, found {len(blocks)}"
+        )
+
+    for idx, block in enumerate(blocks, start=1):
+        lines = [ln.rstrip() for ln in block.splitlines() if ln.strip()]
+        if not lines or lines[0].strip() != "sequenceDiagram":
+            errors.append(f"{path}: diagram #{idx} must start with 'sequenceDiagram'")
+            continue
+        participants: list[str] = []
+        for ln in lines[1:]:
+            m = PARTICIPANT_RE.match(ln)
+            if m:
+                label = (m.group(2) or m.group(1)).strip().strip('"')
+                participants.append(label)
+        if not participants:
+            errors.append(f"{path}: diagram #{idx} has no declared participants")
+            continue
+        if roles:
+            last_pos = -1
+            for p in participants:
+                matched_role = None
+                for r_idx, role in enumerate(roles):
+                    if p == role or p.startswith(f"{role}:") or p.startswith(f"{role} ("):
+                        matched_role = r_idx
+                        break
+                if matched_role is None:
+                    errors.append(
+                        f"{path}: diagram #{idx} participant {p!r} does not match declared architecture roles {roles}"
+                    )
+                else:
+                    if matched_role < last_pos:
+                        errors.append(
+                            f"{path}: diagram #{idx} participant {p!r} is out of architecture role order {roles}"
+                        )
+                    last_pos = matched_role
+    return errors
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Validate use cases, gaps, and Mermaid diagrams.")
+    parser.add_argument(
+        "--strict-clean",
+        action="store_true",
+        help="Fail if any use case is marked dirty (used by pre-push hook).",
+    )
+    args = parser.parse_args()
+
+    errors: list[str] = []
+
+    if not ARCH_PATH.exists():
+        errors.append(f"Missing {ARCH_PATH}")
+    if not REQS_PATH.exists():
+        errors.append(f"Missing {REQS_PATH}")
+    if not UC_DIR.exists():
+        errors.append(f"Missing {UC_DIR}")
+        for e in errors:
+            print(f"ERROR: {e}", file=sys.stderr)
+        return 1
+
+    roles = parse_declared_roles()
+    if not roles:
+        errors.append(f"{ARCH_PATH}: missing '<!-- ROLES: ... -->' declaration")
+
+    gap_ucs, gap_errors = parse_open_gaps()
+    errors.extend(gap_errors)
+
+    all_gap_referenced_ucs: set[str] = set()
+    for ucs in gap_ucs.values():
+        all_gap_referenced_ucs.update(ucs)
+
+    all_declared_ucs: dict[str, tuple[bool, Path]] = {}
+
+    uc_files = sorted(p for p in UC_DIR.glob("*.md") if p.name != "README.md")
+    if not uc_files:
+        errors.append(f"{UC_DIR}: no use-case group files found")
+
+    for uc_file in uc_files:
+        try:
+            uc_map, body = parse_frontmatter(uc_file)
+        except ValueError as exc:
+            errors.append(str(exc))
+            continue
+
+        for uc_id, is_dirty in uc_map.items():
+            if uc_id in all_declared_ucs:
+                errors.append(f"{uc_file}: duplicate use case ID {uc_id}")
+            all_declared_ucs[uc_id] = (is_dirty, uc_file)
+
+            if f"## {uc_id}" not in body:
+                errors.append(f"{uc_file}: missing heading '## {uc_id}'")
+
+            referenced_in_gap = uc_id in all_gap_referenced_ucs
+            if is_dirty != referenced_in_gap:
+                errors.append(
+                    f"{uc_file}: {uc_id} has dirty={str(is_dirty).lower()} "
+                    f"but open gaps reference={str(referenced_in_gap).lower()}"
+                )
+
+            if args.strict_clean and is_dirty:
+                errors.append(f"{uc_file}: {uc_id} is dirty (push blocked while open gaps exist)")
+
+        # Ensure no gap notes/tables inside UC docs
+        if re.search(r"\bG-\d{2}\b", body):
+            errors.append(f"{uc_file}: gap IDs must live only in docs/gaps.md, not in use-case files")
+
+        errors.extend(validate_diagrams(uc_file, body, set(uc_map.keys()), roles))
+
+    for gap_id, ucs in gap_ucs.items():
+        for uc_id in sorted(ucs):
+            if uc_id not in all_declared_ucs:
+                errors.append(f"{GAPS_PATH}: {gap_id} references unknown use case {uc_id}")
+
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"usecases-check OK: {len(all_declared_ucs)} use cases across {len(uc_files)} files, "
+        f"{len(gap_ucs)} open gaps."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
