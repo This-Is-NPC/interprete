@@ -58,6 +58,10 @@ jobs:
           echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
           "${HOME}/.cargo/bin/cargo-deny" --version
 
+      - name: Fetch Cargo dependencies
+        shell: bash
+        run: cargo fetch --locked
+
       - name: Run repository checks
         shell: bash
         env:
