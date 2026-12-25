@@ -14,6 +14,8 @@ use axum::Router;
 use axum::middleware;
 use axum::routing::{get, post};
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -30,6 +32,8 @@ pub struct HttpState {
     pub audio: Arc<AudioService>,
     pub realtime: Arc<RealtimeService>,
     pub auth_token: Option<String>,
+    pub shutdown: CancellationToken,
+    pub ws_semaphore: Arc<Semaphore>,
 }
 
 pub fn build_router(state: HttpState) -> Router {
@@ -56,9 +60,17 @@ pub async fn serve_tcp(addr: SocketAddr, state: HttpState) -> Result<(), DomainE
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|err| DomainError::Internal(format!("TCP bind {addr} failed: {err}")))?;
+    let shutdown_token = state.shutdown.clone();
     let router = build_router(state);
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                () = shutdown_signal() => {
+                    shutdown_token.cancel();
+                }
+                () = shutdown_token.cancelled() => {}
+            }
+        })
         .await
         .map_err(|err| DomainError::Internal(format!("HTTP server error: {err}")))
 }
@@ -83,9 +95,17 @@ pub async fn serve_unix(socket_path: &Path, state: HttpState) -> Result<(), Doma
     std::fs::set_permissions(socket_path, perms)
         .map_err(|err| DomainError::Internal(format!("chmod socket failed: {err}")))?;
 
+    let shutdown_token = state.shutdown.clone();
     let router = build_router(state);
     let result = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                () = shutdown_signal() => {
+                    shutdown_token.cancel();
+                }
+                () = shutdown_token.cancelled() => {}
+            }
+        })
         .await
         .map_err(|err| DomainError::Internal(format!("Unix HTTP server error: {err}")));
     let _ = tokio::fs::remove_file(socket_path).await;

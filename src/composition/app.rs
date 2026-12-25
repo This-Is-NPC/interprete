@@ -3,9 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
 use crate::adapters::driven::model_cache::FsModelCache;
 use crate::adapters::driven::opus_codec::LibOpusCodec;
-use crate::adapters::driven::ort_runtime::OrtRuntime;
+use crate::adapters::driven::ort_runtime::{LocalSystemDiagnostics, OrtRuntime};
 use crate::adapters::driven::stt_parakeet::{PARAKEET_MODEL_ID, ParakeetSttEngine};
 use crate::adapters::driven::tts_kokoro::{KOKORO_MODEL_ID, KokoroTtsEngine};
 use crate::adapters::driven::tts_piper::{PIPER_MODEL_ID, PiperTtsEngine};
@@ -16,10 +19,15 @@ use crate::adapters::driving::http::HttpState;
 use crate::application::audio_service::AudioService;
 use crate::application::health_service::HealthService;
 use crate::application::model_service::ModelService;
-use crate::application::ports::{AudioCodec, ModelRepository, SttEngine, TtsEngine, VadEngine};
+use crate::application::ports::{
+    AudioCodec, ModelRepository, SttEngine, SystemDiagnostics, TtsEngine, VadEngine,
+};
 use crate::application::realtime_service::RealtimeService;
 use crate::composition::config::AppConfig;
 use crate::domain::voice::{TtsEngineKind, VoiceSpec};
+
+const MAX_CONCURRENT_WS_SESSIONS: usize = 16;
+const POCKET_TTS_MAX_INTRA_THREADS: usize = 4;
 
 pub struct AppContainer {
     pub models: Arc<ModelService>,
@@ -27,6 +35,8 @@ pub struct AppContainer {
     pub health: Arc<HealthService>,
     pub realtime: Arc<RealtimeService>,
     pub config: AppConfig,
+    pub shutdown: CancellationToken,
+    pub ws_semaphore: Arc<Semaphore>,
 }
 
 impl AppContainer {
@@ -68,7 +78,7 @@ impl AppContainer {
             TtsEngineKind::PocketTts,
             Arc::new(PocketTtsEngine::new(
                 model_repo.model_dir(POCKET_TTS_MODEL_ID),
-                ort_runtime.clone(),
+                ort_runtime.with_max_intra_threads(POCKET_TTS_MAX_INTRA_THREADS),
             )),
         );
         tts_engines.insert(
@@ -103,6 +113,8 @@ impl AppContainer {
         vad_engine: Arc<dyn VadEngine>,
     ) -> Self {
         let active_sessions = Arc::new(AtomicUsize::new(0));
+        let shutdown = CancellationToken::new();
+        let ws_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_WS_SESSIONS));
         let models = Arc::new(ModelService::new(
             model_repo,
             stt_engines,
@@ -112,19 +124,23 @@ impl AppContainer {
         ));
         let audio = Arc::new(AudioService::new(
             Arc::clone(&models),
-            audio_codec,
+            Arc::clone(&audio_codec),
             config.defaults.stt_model.clone(),
             config.runtime.max_stt_concurrency,
             config.runtime.max_tts_concurrency,
         ));
+        let diagnostics: Arc<dyn SystemDiagnostics> = Arc::new(LocalSystemDiagnostics::new(
+            config.runtime.ort_dylib_path.clone(),
+        ));
         let health = Arc::new(HealthService::new(
             Arc::clone(&models),
             Arc::clone(&active_sessions),
-            config.runtime.ort_dylib_path.clone(),
+            diagnostics,
         ));
         let realtime = Arc::new(RealtimeService::new(
             Arc::clone(&models),
             Arc::clone(&audio),
+            audio_codec,
             VoiceSpec::from_base_voice(config.defaults.tts_voice.clone()),
             active_sessions,
         ));
@@ -135,6 +151,8 @@ impl AppContainer {
             health,
             realtime,
             config,
+            shutdown,
+            ws_semaphore,
         }
     }
 
@@ -145,22 +163,29 @@ impl AppContainer {
             audio: Arc::clone(&self.audio),
             realtime: Arc::clone(&self.realtime),
             auth_token: self.config.server.auth_token.clone(),
+            shutdown: self.shutdown.clone(),
+            ws_semaphore: Arc::clone(&self.ws_semaphore),
         }
     }
 
     pub fn spawn_idle_eviction(&self) -> tokio::task::JoinHandle<()> {
         let models = Arc::clone(&self.models);
+        let shutdown = self.shutdown.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(30));
             loop {
-                ticker.tick().await;
-                let evicted = models.evict_idle().await;
-                for model_id in evicted {
-                    tracing::info!(
-                        target: "interprete::models",
-                        model_id = %model_id,
-                        "evicted idle model"
-                    );
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let evicted = models.evict_idle().await;
+                        for model_id in evicted {
+                            tracing::info!(
+                                target: "interprete::models",
+                                model_id = %model_id,
+                                "evicted idle model"
+                            );
+                        }
+                    }
                 }
             }
         })

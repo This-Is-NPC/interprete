@@ -11,14 +11,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use interprete::adapters::driven::model_cache::FsModelCache;
 use interprete::adapters::driven::opus_codec::LibOpusCodec;
+use interprete::adapters::driven::tts_pocket::{
+    MAX_REFERENCE_AUDIO_BYTES, MAX_REFERENCE_AUDIO_SECS, MIN_REFERENCE_AUDIO_SECS,
+};
 use interprete::application::ports::{
     AudioCodec, ModelRepository, SttEngine, SynthesisOutput, TranscriptResult, TranscriptSegment,
-    TtsEngine, VadEngine,
+    TtsEngine, VadEngine, VadStream,
 };
 use interprete::composition::app::AppContainer;
 use interprete::composition::config::AppConfig;
+use interprete::domain::audio::validate_reference_wav;
 use interprete::domain::error::DomainError;
-use interprete::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceSpec, builtin_base_voices};
+use interprete::domain::voice::{
+    BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceSpec, builtin_base_voices,
+};
 use tempfile::TempDir;
 
 pub struct SyntheticStt {
@@ -86,6 +92,14 @@ impl SyntheticTts {
     }
 }
 
+fn is_safe_voice_id(voice_id: &str) -> bool {
+    !voice_id.is_empty()
+        && voice_id.len() <= 64
+        && voice_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[async_trait]
 impl TtsEngine for SyntheticTts {
     fn kind(&self) -> TtsEngineKind {
@@ -115,24 +129,59 @@ impl TtsEngine for SyntheticTts {
         &self,
         voice: &VoiceSpec,
         text: &str,
-        _speed_override: Option<f32>,
+        speed_override: Option<f32>,
         _language_override: Option<&str>,
     ) -> Result<SynthesisOutput, DomainError> {
         voice.validate()?;
-        if matches!(self.kind, TtsEngineKind::Supertonic | TtsEngineKind::Kokoro) {
-            let _ = voice.resolved_blend()?;
+        if text.trim().is_empty() {
+            return Err(DomainError::Validation("text cannot be empty".into()));
         }
+
+        let speed = speed_override.unwrap_or(voice.prosody.speed);
+        if !speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
+            return Err(DomainError::Validation(format!(
+                "speed must be within {MIN_SPEED}..={MAX_SPEED}"
+            )));
+        }
+
+        if let Some(id) = &voice.voice
+            && !is_safe_voice_id(id)
+        {
+            return Err(DomainError::Validation(format!(
+                "invalid voice identifier: '{id}'"
+            )));
+        }
+
+        if matches!(self.kind, TtsEngineKind::Supertonic | TtsEngineKind::Kokoro) {
+            let blend = voice.resolved_blend()?;
+            for comp in &blend.components {
+                if !is_safe_voice_id(&comp.voice) {
+                    return Err(DomainError::Validation(format!(
+                        "invalid blend voice identifier: '{}'",
+                        comp.voice
+                    )));
+                }
+            }
+        }
+
         if self.kind == TtsEngineKind::PocketTts
             && let Some(ref_b64) = &voice.reference_audio_b64
         {
-            let decoded = BASE64
-                .decode(ref_b64)
-                .map_err(|err| DomainError::Validation(format!("invalid base64 ref: {err}")))?;
-            if decoded.is_empty() {
+            let trimmed = ref_b64.trim();
+            if trimmed.is_empty() {
                 return Err(DomainError::Validation(
-                    "reference_audio_b64 decoded to empty payload".into(),
+                    "reference_audio_b64 cannot be empty".into(),
                 ));
             }
+            let decoded = BASE64
+                .decode(trimmed)
+                .map_err(|err| DomainError::Validation(format!("invalid base64 ref: {err}")))?;
+            let _ = validate_reference_wav(
+                &decoded,
+                MAX_REFERENCE_AUDIO_BYTES,
+                MIN_REFERENCE_AUDIO_SECS,
+                MAX_REFERENCE_AUDIO_SECS,
+            )?;
         }
 
         self.loaded.store(true, Ordering::Relaxed);
@@ -156,13 +205,42 @@ impl TtsEngine for SyntheticTts {
 }
 
 pub struct EnergyVad {
-    loaded: AtomicBool,
+    loaded: Arc<AtomicBool>,
 }
 
 impl EnergyVad {
     pub fn new() -> Self {
         Self {
-            loaded: AtomicBool::new(false),
+            loaded: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+struct EnergyVadStream {
+    loaded: Arc<AtomicBool>,
+    consecutive_loud_frames: usize,
+}
+
+#[async_trait]
+impl VadStream for EnergyVadStream {
+    async fn speech_probability(&mut self, pcm_16k: &[f32]) -> Result<f32, DomainError> {
+        self.loaded.store(true, Ordering::Relaxed);
+        if pcm_16k.is_empty() {
+            self.consecutive_loud_frames = 0;
+            return Ok(0.0);
+        }
+        let rms = (pcm_16k.iter().map(|s| s * s).sum::<f32>() / pcm_16k.len() as f32).sqrt();
+        if rms > 0.05 {
+            self.consecutive_loud_frames = self.consecutive_loud_frames.saturating_add(1);
+            Ok(0.92)
+        } else if self.consecutive_loud_frames >= 3 {
+            // Simulate recurrent hidden-state hangover on sustained speech so shared VAD state
+            // across concurrent sessions would bleed speech into a silent sibling client.
+            self.consecutive_loud_frames = 0;
+            Ok(0.65)
+        } else {
+            self.consecutive_loud_frames = 0;
+            Ok(0.05)
         }
     }
 }
@@ -180,14 +258,11 @@ impl VadEngine for EnergyVad {
         self.loaded.store(false, Ordering::Relaxed);
     }
 
-    fn speech_probability(&self, pcm_16k_frame: &[f32]) -> Result<f32, DomainError> {
-        self.loaded.store(true, Ordering::Relaxed);
-        if pcm_16k_frame.is_empty() {
-            return Ok(0.0);
-        }
-        let rms =
-            (pcm_16k_frame.iter().map(|s| s * s).sum::<f32>() / pcm_16k_frame.len() as f32).sqrt();
-        Ok(if rms > 0.05 { 0.92 } else { 0.05 })
+    fn new_stream(&self) -> Result<Box<dyn VadStream>, DomainError> {
+        Ok(Box::new(EnergyVadStream {
+            loaded: Arc::clone(&self.loaded),
+            consecutive_loud_frames: 0,
+        }))
     }
 }
 

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde::Serialize;
 
 use crate::application::model_service::ModelService;
+use crate::application::ports::SystemDiagnostics;
 use crate::domain::model::ModelRecord;
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,10 +18,10 @@ pub struct HealthReport {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CapabilitiesReport {
-    pub engines: Vec<&'static str>,
+    pub engines: Vec<String>,
     pub audio_formats: Vec<&'static str>,
     pub realtime_formats: Vec<&'static str>,
-    pub languages: Vec<&'static str>,
+    pub languages: Vec<String>,
     pub models: Vec<ModelRecord>,
 }
 
@@ -38,46 +39,39 @@ pub struct DoctorReport {
 pub struct HealthService {
     models: Arc<ModelService>,
     active_sessions: Arc<AtomicUsize>,
-    ort_dylib_hint: Option<String>,
+    diagnostics: Arc<dyn SystemDiagnostics>,
 }
 
 impl HealthService {
     pub fn new(
         models: Arc<ModelService>,
         active_sessions: Arc<AtomicUsize>,
-        ort_dylib_hint: Option<String>,
+        diagnostics: Arc<dyn SystemDiagnostics>,
     ) -> Self {
         Self {
             models,
             active_sessions,
-            ort_dylib_hint,
+            diagnostics,
         }
     }
 
     pub fn health(&self) -> HealthReport {
+        let snapshot = self.diagnostics.probe();
         HealthReport {
             status: "ok",
             version: env!("CARGO_PKG_VERSION"),
             loaded_engines: self.models.loaded_engines(),
             active_sessions: self.active_sessions.load(Ordering::Relaxed),
-            rss_mb: read_process_rss_mb(),
+            rss_mb: snapshot.memory_rss_mb as f64,
         }
     }
 
     pub fn capabilities(&self) -> CapabilitiesReport {
         CapabilitiesReport {
-            engines: vec![
-                "parakeet_tdt",
-                "whisper",
-                "supertonic",
-                "kokoro",
-                "pocket_tts",
-                "piper",
-                "silero_vad",
-            ],
+            engines: self.models.registered_engine_names(),
             audio_formats: vec!["pcm", "wav", "opus"],
             realtime_formats: vec!["pcm16", "opus"],
-            languages: vec!["pt-BR", "en-US"],
+            languages: self.models.supported_languages(),
             models: self.models.list(),
         }
     }
@@ -87,84 +81,17 @@ impl HealthService {
     }
 
     pub fn doctor(&self) -> DoctorReport {
-        let resolved_hint = self.resolve_ort_dylib_hint();
-        let ort_available = resolved_hint.is_some();
-
+        let snapshot = self.diagnostics.probe();
         DoctorReport {
             arch: std::env::consts::ARCH,
             cpu_threads: std::thread::available_parallelism().map_or(1, usize::from),
             cpu_features: detect_cpu_features(),
-            ort_dylib_available: ort_available,
-            ort_dylib_hint: resolved_hint.or_else(|| self.ort_dylib_hint.clone()),
-            rss_mb: read_process_rss_mb(),
+            ort_dylib_available: snapshot.ort_dylib_path.is_some(),
+            ort_dylib_hint: snapshot.ort_dylib_path,
+            rss_mb: snapshot.memory_rss_mb as f64,
             models: self.models.list(),
         }
     }
-
-    fn resolve_ort_dylib_hint(&self) -> Option<String> {
-        if let Some(hint) = &self.ort_dylib_hint
-            && std::path::Path::new(hint).exists()
-        {
-            return Some(hint.clone());
-        }
-        if let Ok(path) = std::env::var("ORT_DYLIB_PATH")
-            && std::path::Path::new(&path).exists()
-        {
-            return Some(path);
-        }
-        for candidate in [
-            "/usr/lib/libonnxruntime.so",
-            "/usr/local/lib/libonnxruntime.so",
-            "/usr/lib64/libonnxruntime.so",
-        ] {
-            if std::path::Path::new(candidate).exists() {
-                return Some(candidate.to_string());
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let uv_cache = std::path::PathBuf::from(home).join(".cache/uv/archive-v0");
-            if let Some(found) = find_ort_in_dir(&uv_cache, 5) {
-                return Some(found.to_string_lossy().into_owned());
-            }
-        }
-        None
-    }
-}
-
-fn find_ort_in_dir(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
-    if depth == 0 || !dir.is_dir() {
-        return None;
-    }
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.starts_with("libonnxruntime.so")
-        {
-            return Some(path);
-        }
-        if path.is_dir()
-            && let Some(found) = find_ort_in_dir(&path, depth - 1)
-        {
-            return Some(found);
-        }
-    }
-    None
-}
-
-fn read_process_rss_mb() -> f64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = std::fs::read_to_string("/proc/self/statm")
-            && let Some(rss_pages) = content.split_whitespace().nth(1)
-            && let Ok(pages) = rss_pages.parse::<u64>()
-        {
-            // Standard 4 KiB page size on Linux x86_64/ARM64.
-            return (pages * 4096) as f64 / (1024.0 * 1024.0);
-        }
-    }
-    0.0
 }
 
 fn detect_cpu_features() -> Vec<&'static str> {

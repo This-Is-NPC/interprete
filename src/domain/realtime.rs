@@ -86,12 +86,6 @@ pub enum ServerEvent {
     VadSpeechStart { timestamp_ms: u64 },
     #[serde(rename = "vad.speech_end")]
     VadSpeechEnd { timestamp_ms: u64 },
-    #[serde(rename = "stt.partial")]
-    SttPartial {
-        text: String,
-        language: String,
-        latency_ms: u64,
-    },
     #[serde(rename = "stt.final")]
     SttFinal {
         text: String,

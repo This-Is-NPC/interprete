@@ -133,7 +133,7 @@ impl VoiceSpec {
         }
     }
 
-    /// Resolves effective Kokoro blend components from either explicit `blend` or single `voice`.
+    /// Resolves effective blend components from either explicit `blend` or single `voice`.
     pub fn resolved_blend(&self) -> Result<VoiceBlend, DomainError> {
         if let Some(blend) = &self.blend {
             return Ok(blend.clone());
@@ -147,9 +147,10 @@ impl VoiceSpec {
                 }],
             });
         }
-        Err(DomainError::Validation(
-            "kokoro voice specification requires either 'voice' or 'blend'".into(),
-        ))
+        Err(DomainError::Validation(format!(
+            "{} voice specification requires either 'voice' or 'blend'",
+            self.engine.as_str()
+        )))
     }
 
     pub fn validate(&self) -> Result<(), DomainError> {
@@ -174,6 +175,14 @@ impl VoiceSpec {
             return Err(DomainError::Validation("voice name cannot be empty".into()));
         }
 
+        if let Some(ref_audio) = &self.reference_audio_b64
+            && ref_audio.trim().is_empty()
+        {
+            return Err(DomainError::Validation(
+                "reference_audio_b64 cannot be empty".into(),
+            ));
+        }
+
         if let Some(blend) = &self.blend {
             if blend.components.is_empty() || blend.components.len() > MAX_BLEND_COMPONENTS {
                 return Err(DomainError::Validation(format!(
@@ -196,6 +205,12 @@ impl VoiceSpec {
 
         match self.engine {
             TtsEngineKind::Supertonic | TtsEngineKind::Kokoro => {
+                if self.reference_audio_b64.is_some() {
+                    return Err(DomainError::Validation(format!(
+                        "{} voice spec does not support 'reference_audio_b64'",
+                        self.engine.as_str()
+                    )));
+                }
                 if self.voice.is_none() && self.blend.is_none() {
                     return Err(DomainError::Validation(format!(
                         "{} voice spec requires 'voice' or 'blend'",
@@ -204,13 +219,24 @@ impl VoiceSpec {
                 }
             }
             TtsEngineKind::PocketTts => {
+                if self.blend.is_some() {
+                    return Err(DomainError::Validation(
+                        "pocket_tts voice spec does not support 'blend'".into(),
+                    ));
+                }
                 if self.reference_audio_b64.is_none() && self.voice.is_none() {
                     return Err(DomainError::Validation(
                         "pocket_tts voice spec requires 'reference_audio_b64' or 'voice'".into(),
                     ));
                 }
             }
-            TtsEngineKind::Piper => {}
+            TtsEngineKind::Piper => {
+                if self.blend.is_some() || self.reference_audio_b64.is_some() {
+                    return Err(DomainError::Validation(
+                        "piper voice spec does not support 'blend' or 'reference_audio_b64'".into(),
+                    ));
+                }
+            }
         }
 
         Ok(())
@@ -343,21 +369,57 @@ fn slerp_pair(a: &[f32], b: &[f32], t: f32) -> Vec<f32> {
     let cos_omega = dot.clamp(-1.0, 1.0);
     let target_norm = norm_a * (1.0 - t) + norm_b * t;
 
-    if cos_omega > 0.9995 {
+    let omega = cos_omega.acos();
+    let sin_omega = omega.sin();
+
+    if cos_omega > 0.9995 || cos_omega < -0.9995 || sin_omega.abs() < 1e-4 {
+        if cos_omega < 0.0 && a.len() >= 2 {
+            // Anti-parallel vectors: rotate smoothly along a deterministic great circle.
+            let mut min_idx = 0;
+            let mut min_abs = f32::INFINITY;
+            for (i, &x) in a.iter().enumerate() {
+                let abs_u = (x / norm_a).abs();
+                if abs_u < min_abs {
+                    min_abs = abs_u;
+                    min_idx = i;
+                }
+            }
+            let ua_k = a[min_idx] / norm_a;
+            let mut ortho: Vec<f32> = a
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| {
+                    let e = if i == min_idx { 1.0 } else { 0.0 };
+                    e - ua_k * (x / norm_a)
+                })
+                .collect();
+            let ortho_norm = l2_norm(&ortho).max(f32::EPSILON);
+            for v in &mut ortho {
+                *v /= ortho_norm;
+            }
+            let angle = std::f32::consts::PI * t;
+            let (sin_a, cos_a) = angle.sin_cos();
+            return a
+                .iter()
+                .zip(&ortho)
+                .map(|(&x, &p)| ((x / norm_a) * cos_a + p * sin_a) * target_norm)
+                .collect();
+        }
+
         let mut out: Vec<f32> = a
             .iter()
             .zip(b)
             .map(|(x, y)| (x / norm_a) * (1.0 - t) + (y / norm_b) * t)
             .collect();
-        let n = l2_norm(&out).max(f32::EPSILON);
-        for v in &mut out {
-            *v = (*v / n) * target_norm;
+        let n = l2_norm(&out);
+        if n > 1e-6 {
+            for v in &mut out {
+                *v = (*v / n) * target_norm;
+            }
         }
         return out;
     }
 
-    let omega = cos_omega.acos();
-    let sin_omega = omega.sin();
     let s0 = ((1.0 - t) * omega).sin() / sin_omega;
     let s1 = (t * omega).sin() / sin_omega;
 
@@ -488,5 +550,107 @@ mod tests {
         bad.prosody.speed = 1.0;
         bad.prosody.gain_db = -20.0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn slerp_handles_antiparallel_vectors_smoothly_and_finitely() {
+        let a = [1.0_f32, 0.0];
+        let b = [-1.0_f32, 0.0];
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let out = slerp_pair(&a, &b, t);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "non-finite slerp output at t={t}: {out:?}"
+            );
+            let norm = l2_norm(&out);
+            assert!(
+                (norm - 1.0).abs() < 1e-4,
+                "expected unit norm at t={t}, got {norm} ({out:?})"
+            );
+        }
+
+        let mid = blend_vectors(&[(&a, 0.5), (&b, 0.5)], BlendMethod::Slerp).unwrap();
+        assert!(mid.iter().all(|v| v.is_finite()));
+        assert!((l2_norm(&mid) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn voice_spec_rejects_empty_reference_audio_and_cross_engine_fields() {
+        let sample_blend = VoiceBlend {
+            method: BlendMethod::Slerp,
+            components: vec![BlendComponent {
+                voice: "M1".into(),
+                weight: 1.0,
+            }],
+        };
+
+        // Empty/whitespace reference_audio_b64 rejected.
+        let empty_ref = VoiceSpec {
+            engine: TtsEngineKind::PocketTts,
+            voice: None,
+            blend: None,
+            reference_audio_b64: Some("   ".into()),
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        assert!(empty_ref.validate().is_err());
+
+        // Supertonic & Kokoro reject reference_audio_b64.
+        for engine in [TtsEngineKind::Supertonic, TtsEngineKind::Kokoro] {
+            let spec = VoiceSpec {
+                engine,
+                voice: Some("M1".into()),
+                blend: None,
+                reference_audio_b64: Some("UklGRg==".into()),
+                prosody: ProsodyConfig::default(),
+                fx: FxConfig::default(),
+            };
+            assert!(spec.validate().is_err());
+        }
+
+        // PocketTts rejects blend.
+        let pocket_blend = VoiceSpec {
+            engine: TtsEngineKind::PocketTts,
+            voice: Some("alba".into()),
+            blend: Some(sample_blend.clone()),
+            reference_audio_b64: None,
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        assert!(pocket_blend.validate().is_err());
+
+        // Piper rejects both blend and reference_audio_b64.
+        let piper_blend = VoiceSpec {
+            engine: TtsEngineKind::Piper,
+            voice: Some("faber".into()),
+            blend: Some(sample_blend),
+            reference_audio_b64: None,
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        assert!(piper_blend.validate().is_err());
+
+        let piper_ref = VoiceSpec {
+            engine: TtsEngineKind::Piper,
+            voice: Some("faber".into()),
+            blend: None,
+            reference_audio_b64: Some("UklGRg==".into()),
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        assert!(piper_ref.validate().is_err());
+
+        // resolved_blend reports the active engine name.
+        let missing_supertonic = VoiceSpec {
+            engine: TtsEngineKind::Supertonic,
+            voice: None,
+            blend: None,
+            reference_audio_b64: None,
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        let err = missing_supertonic.resolved_blend().unwrap_err();
+        assert!(err.to_string().contains("supertonic"));
     }
 }
