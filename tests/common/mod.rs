@@ -1,0 +1,212 @@
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::f32::consts::PI;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use interprete::adapters::driven::fs_voice_store::FsVoicePresetStore;
+use interprete::adapters::driven::model_cache::FsModelCache;
+use interprete::adapters::driven::opus_codec::LibOpusCodec;
+use interprete::application::ports::{
+    AudioCodec, ModelRepository, SttEngine, SynthesisOutput, TranscriptResult, TranscriptSegment,
+    TtsEngine, VadEngine, VoicePresetStore,
+};
+use interprete::composition::app::AppContainer;
+use interprete::composition::config::AppConfig;
+use interprete::domain::audio::TTS_SAMPLE_RATE;
+use interprete::domain::error::DomainError;
+use interprete::domain::voice::{TtsEngineKind, VoicePreset};
+use tempfile::TempDir;
+
+pub struct SyntheticStt {
+    loaded: AtomicBool,
+}
+
+impl SyntheticStt {
+    pub fn new() -> Self {
+        Self {
+            loaded: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl SttEngine for SyntheticStt {
+    fn model_id(&self) -> &'static str {
+        "parakeet-tdt-0.6b-v3-int8"
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Relaxed)
+    }
+
+    fn unload(&self) {
+        self.loaded.store(false, Ordering::Relaxed);
+    }
+
+    async fn transcribe(
+        &self,
+        pcm_16k: &[f32],
+        language: Option<&str>,
+    ) -> Result<TranscriptResult, DomainError> {
+        self.loaded.store(true, Ordering::Relaxed);
+        let duration_ms = (pcm_16k.len() as u64 * 1000) / 16_000;
+        let lang = language.unwrap_or("pt-BR").to_string();
+        Ok(TranscriptResult {
+            text: format!("transcribed {duration_ms}ms"),
+            language: lang,
+            duration_ms,
+            segments: vec![TranscriptSegment {
+                start_ms: 0,
+                end_ms: duration_ms,
+                text: format!("transcribed {duration_ms}ms"),
+            }],
+        })
+    }
+}
+
+pub struct SyntheticTts {
+    kind: TtsEngineKind,
+    model_id: &'static str,
+    loaded: AtomicBool,
+    delay_ms: u64,
+}
+
+impl SyntheticTts {
+    pub fn new(kind: TtsEngineKind, model_id: &'static str, delay_ms: u64) -> Self {
+        Self {
+            kind,
+            model_id,
+            loaded: AtomicBool::new(false),
+            delay_ms,
+        }
+    }
+}
+
+#[async_trait]
+impl TtsEngine for SyntheticTts {
+    fn kind(&self) -> TtsEngineKind {
+        self.kind
+    }
+
+    fn model_id(&self) -> &'static str {
+        self.model_id
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Relaxed)
+    }
+
+    fn unload(&self) {
+        self.loaded.store(false, Ordering::Relaxed);
+    }
+
+    async fn synthesize(
+        &self,
+        _preset: &VoicePreset,
+        text: &str,
+        _speed_override: Option<f32>,
+        _language_override: Option<&str>,
+    ) -> Result<SynthesisOutput, DomainError> {
+        self.loaded.store(true, Ordering::Relaxed);
+        if self.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        }
+        // Generate a clean 120 ms 440 Hz tone scaled by text length (capped at 4800 samples).
+        let len = (text.len().max(1) * 240).clamp(2400, 4800);
+        let samples: Vec<f32> = (0..len)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / TTS_SAMPLE_RATE as f32).sin() * 0.35)
+            .collect();
+        Ok(SynthesisOutput {
+            samples,
+            sample_rate: TTS_SAMPLE_RATE,
+        })
+    }
+}
+
+pub struct EnergyVad {
+    loaded: AtomicBool,
+}
+
+impl EnergyVad {
+    pub fn new() -> Self {
+        Self {
+            loaded: AtomicBool::new(false),
+        }
+    }
+}
+
+impl VadEngine for EnergyVad {
+    fn model_id(&self) -> &'static str {
+        "silero-vad"
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::Relaxed)
+    }
+
+    fn unload(&self) {
+        self.loaded.store(false, Ordering::Relaxed);
+    }
+
+    fn speech_probability(&self, pcm_16k_frame: &[f32]) -> Result<f32, DomainError> {
+        self.loaded.store(true, Ordering::Relaxed);
+        if pcm_16k_frame.is_empty() {
+            return Ok(0.0);
+        }
+        let rms =
+            (pcm_16k_frame.iter().map(|s| s * s).sum::<f32>() / pcm_16k_frame.len() as f32).sqrt();
+        Ok(if rms > 0.05 { 0.92 } else { 0.05 })
+    }
+}
+
+pub fn build_test_app(auth_token: Option<&str>, tts_delay_ms: u64) -> (AppContainer, TempDir) {
+    let dir = TempDir::new().expect("create temp dir");
+    let mut cfg = AppConfig::default();
+    cfg.storage.data_dir = Some(dir.path().to_path_buf());
+    cfg.server.auth_token = auth_token.map(str::to_string);
+
+    let repo: Arc<dyn ModelRepository> = Arc::new(FsModelCache::new(dir.path()));
+    let store: Arc<dyn VoicePresetStore> =
+        Arc::new(FsVoicePresetStore::new(dir.path().to_path_buf()));
+    let codec: Arc<dyn AudioCodec> = Arc::new(LibOpusCodec::new());
+
+    let mut stt_engines: HashMap<String, Arc<dyn SttEngine>> = HashMap::new();
+    stt_engines.insert(
+        "parakeet-tdt-0.6b-v3-int8".into(),
+        Arc::new(SyntheticStt::new()),
+    );
+
+    let mut tts_engines: HashMap<TtsEngineKind, Arc<dyn TtsEngine>> = HashMap::new();
+    tts_engines.insert(
+        TtsEngineKind::Kokoro,
+        Arc::new(SyntheticTts::new(
+            TtsEngineKind::Kokoro,
+            "kokoro-82m-onnx",
+            tts_delay_ms,
+        )),
+    );
+    tts_engines.insert(
+        TtsEngineKind::PocketTts,
+        Arc::new(SyntheticTts::new(
+            TtsEngineKind::PocketTts,
+            "pocket-tts-onnx",
+            tts_delay_ms,
+        )),
+    );
+
+    let vad: Arc<dyn VadEngine> = Arc::new(EnergyVad::new());
+    let app =
+        AppContainer::with_dependencies(cfg, repo, store, codec, stt_engines, tts_engines, vad);
+    (app, dir)
+}
+
+pub fn sine_wave(sr: u32, secs: f32, amp: f32) -> Vec<f32> {
+    let len = (sr as f32 * secs) as usize;
+    (0..len)
+        .map(|i| (2.0 * PI * 440.0 * i as f32 / sr as f32).sin() * amp)
+        .collect()
+}
