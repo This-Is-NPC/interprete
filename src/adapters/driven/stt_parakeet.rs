@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -9,15 +10,19 @@ use ort::value::{Outlet, TensorElementType, TensorRef};
 
 use crate::adapters::driven::ort_runtime::OrtRuntime;
 use crate::adapters::driven::parakeet_mel::{
-    N_MELS, SAMPLE_RATE, Vocab, advance_tdt_cursor, decode_tdt_step, extract_nemo_mel_128,
+    EmittedToken, N_MELS, SAMPLE_RATE, TdtStepDecision, Vocab, advance_tdt_cursor, decode_tdt_step,
+    extract_nemo_mel_128,
 };
-use crate::application::ports::{SttEngine, TranscriptResult};
+use crate::application::ports::{SttEngine, TranscriptResult, TranscriptSegment};
 use crate::domain::error::DomainError;
 
 pub const PARAKEET_MODEL_ID: &str = "parakeet-tdt-0.6b-v3-int8";
 
 const DEFAULT_LSTM_LAYERS: usize = 2;
 const DEFAULT_LSTM_HIDDEN: usize = 640;
+const MAX_STT_AUDIO_SECS: usize = 600;
+const MAX_STT_AUDIO_SAMPLES: usize = MAX_STT_AUDIO_SECS * SAMPLE_RATE;
+const STT_WINDOW_SAMPLES: usize = 30 * SAMPLE_RATE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IntDtype {
@@ -65,6 +70,7 @@ struct DecoderJointSpec {
     lstm_layers: usize,
     lstm_hidden: usize,
     expected_encoder_dim: Option<usize>,
+    use_positional_inputs: bool,
 }
 
 struct ParakeetSessions {
@@ -80,6 +86,7 @@ pub struct ParakeetSttEngine {
     model_dir: PathBuf,
     runtime: OrtRuntime,
     sessions: Arc<Mutex<Option<ParakeetSessions>>>,
+    loaded: Arc<AtomicBool>,
 }
 
 impl ParakeetSttEngine {
@@ -88,6 +95,7 @@ impl ParakeetSttEngine {
             model_dir,
             runtime,
             sessions: Arc::new(Mutex::new(None)),
+            loaded: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -130,12 +138,13 @@ impl SttEngine for ParakeetSttEngine {
     }
 
     fn is_loaded(&self) -> bool {
-        self.sessions.lock().is_ok_and(|g| g.is_some())
+        self.loaded.load(Ordering::Acquire)
     }
 
     fn unload(&self) {
         if let Ok(mut guard) = self.sessions.lock() {
             *guard = None;
+            self.loaded.store(false, Ordering::Release);
         }
     }
 
@@ -144,7 +153,14 @@ impl SttEngine for ParakeetSttEngine {
         pcm_16k: &[f32],
         language: Option<&str>,
     ) -> Result<TranscriptResult, DomainError> {
+        if pcm_16k.len() > MAX_STT_AUDIO_SAMPLES {
+            return Err(DomainError::Validation(format!(
+                "audio exceeds maximum supported duration of {MAX_STT_AUDIO_SECS}s"
+            )));
+        }
+
         let sessions = Arc::clone(&self.sessions);
+        let loaded_flag = Arc::clone(&self.loaded);
         let model_dir = self.model_dir.clone();
         let runtime = self.runtime.clone();
         let pcm = pcm_16k.to_vec();
@@ -161,6 +177,7 @@ impl SttEngine for ParakeetSttEngine {
             if guard.is_none() {
                 let loaded = Self::load_sessions(&model_dir, &runtime)?;
                 *guard = Some(loaded);
+                loaded_flag.store(true, Ordering::Release);
             }
             let loaded = guard
                 .as_mut()
@@ -172,12 +189,33 @@ impl SttEngine for ParakeetSttEngine {
     }
 }
 
+fn samples_to_ms(samples: usize) -> u64 {
+    (samples as u64).saturating_mul(1_000) / (SAMPLE_RATE as u64)
+}
+
+fn merge_window_output(
+    texts: &mut Vec<String>,
+    all_segments: &mut Vec<TranscriptSegment>,
+    window_text: String,
+    window_segments: Vec<TranscriptSegment>,
+    offset_ms: u64,
+) {
+    if !window_text.is_empty() {
+        texts.push(window_text);
+    }
+    for mut seg in window_segments {
+        seg.start_ms = seg.start_ms.saturating_add(offset_ms);
+        seg.end_ms = seg.end_ms.saturating_add(offset_ms);
+        all_segments.push(seg);
+    }
+}
+
 fn run_parakeet_inference(
     loaded: &mut ParakeetSessions,
     pcm_16k: &[f32],
     language: String,
 ) -> Result<TranscriptResult, DomainError> {
-    let duration_ms = (pcm_16k.len() as u64).saturating_mul(1_000) / (SAMPLE_RATE as u64);
+    let duration_ms = samples_to_ms(pcm_16k.len());
     if pcm_16k.is_empty() {
         return Ok(TranscriptResult {
             text: String::new(),
@@ -187,35 +225,54 @@ fn run_parakeet_inference(
         });
     }
 
-    let (mel, mel_len) = extract_features(loaded, pcm_16k)?;
-    if mel_len == 0 {
+    if pcm_16k.len() <= STT_WINDOW_SAMPLES {
+        let (text, segments) = run_parakeet_window(loaded, pcm_16k)?;
         return Ok(TranscriptResult {
-            text: String::new(),
+            text,
             language,
             duration_ms,
-            segments: Vec::new(),
+            segments,
         });
+    }
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut all_segments: Vec<TranscriptSegment> = Vec::new();
+    for (window_idx, chunk) in pcm_16k.chunks(STT_WINDOW_SAMPLES).enumerate() {
+        let (window_text, window_segments) = run_parakeet_window(loaded, chunk)?;
+        let offset_ms = samples_to_ms(window_idx * STT_WINDOW_SAMPLES);
+        merge_window_output(
+            &mut texts,
+            &mut all_segments,
+            window_text,
+            window_segments,
+            offset_ms,
+        );
+    }
+
+    Ok(TranscriptResult {
+        text: texts.join(" "),
+        language,
+        duration_ms,
+        segments: all_segments,
+    })
+}
+
+fn run_parakeet_window(
+    loaded: &mut ParakeetSessions,
+    pcm_16k: &[f32],
+) -> Result<(String, Vec<TranscriptSegment>), DomainError> {
+    let (mel, mel_len) = extract_features(loaded, pcm_16k)?;
+    if mel_len == 0 {
+        return Ok((String::new(), Vec::new()));
     }
 
     let (enc_outputs, enc_dim, t_enc_stride, t_enc) = run_encoder(loaded, &mel, mel_len)?;
     if t_enc == 0 {
-        return Ok(TranscriptResult {
-            text: String::new(),
-            language,
-            duration_ms,
-            segments: Vec::new(),
-        });
+        return Ok((String::new(), Vec::new()));
     }
 
     let emitted = run_tdt_greedy_decode(loaded, &enc_outputs, enc_dim, t_enc_stride, t_enc)?;
-    let (text, segments) = loaded.vocab.detokenize_pieces(&emitted);
-
-    Ok(TranscriptResult {
-        text,
-        language,
-        duration_ms,
-        segments,
-    })
+    Ok(loaded.vocab.detokenize_with_timestamps(&emitted))
 }
 
 fn extract_features(
@@ -228,13 +285,25 @@ fn extract_features(
         return Ok((mel, len));
     };
 
-    let n_samples = pcm_16k.len();
+    let clean_pcm: Cow<'_, [f32]> = if pcm_16k.iter().all(|s| s.is_finite()) {
+        Cow::Borrowed(pcm_16k)
+    } else {
+        Cow::Owned(
+            pcm_16k
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 })
+                .collect(),
+        )
+    };
+
+    let n_samples = clean_pcm.len();
     let len_i32 = [n_samples as i32];
     let len_i64 = [n_samples as i64];
 
-    let wav_val: SessionInputValue<'_> = TensorRef::from_array_view(([1usize, n_samples], pcm_16k))
-        .map_err(|err| ort_err("nemo128 waveforms tensor", &err))?
-        .into();
+    let wav_val: SessionInputValue<'_> =
+        TensorRef::from_array_view(([1usize, n_samples], clean_pcm.as_ref()))
+            .map_err(|err| ort_err("nemo128 waveforms tensor", &err))?
+            .into();
     let len_val = make_1d_int_input(spec.lengths_dtype, &len_i32, &len_i64)?;
 
     let inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = vec![
@@ -361,7 +430,7 @@ fn run_tdt_greedy_decode(
     enc_dim: usize,
     t_enc_stride: usize,
     t_enc: usize,
-) -> Result<Vec<(u32, usize)>, DomainError> {
+) -> Result<Vec<EmittedToken>, DomainError> {
     let vocab_size = loaded.vocab.len();
     let blank_id = loaded.vocab.blank_id();
     let state_shape = [
@@ -376,7 +445,7 @@ fn run_tdt_greedy_decode(
     let mut enc_frame = vec![0.0_f32; enc_dim];
 
     let mut last_token = blank_id;
-    let mut emitted: Vec<(u32, usize)> = Vec::new();
+    let mut emitted: Vec<EmittedToken> = Vec::new();
     let mut frame_idx: usize = 0;
     let mut emitted_on_frame: usize = 0;
 
@@ -398,7 +467,14 @@ fn run_tdt_greedy_decode(
         )?;
 
         if !decision.is_blank {
-            emitted.push((decision.token, frame_idx));
+            let token_end_frame = frame_idx
+                .saturating_add(decision.duration.max(1))
+                .min(t_enc);
+            emitted.push(EmittedToken {
+                token_id: decision.token as usize,
+                start_frame: frame_idx,
+                end_frame: token_end_frame,
+            });
             last_token = decision.token;
         }
 
@@ -419,7 +495,7 @@ fn run_decoder_joint_step(
     cell_state: &mut [f32],
     vocab_size: usize,
     blank_id: u32,
-) -> Result<crate::adapters::driven::parakeet_mel::TdtStepDecision, DomainError> {
+) -> Result<TdtStepDecision, DomainError> {
     let target_i32 = [last_token as i32];
     let target_i64 = [i64::from(last_token)];
     let target_len_i32 = [1_i32];
@@ -440,20 +516,24 @@ fn run_decoder_joint_step(
         .map_err(|err| ort_err("decoder input_states_2 tensor", &err))?
         .into();
 
-    let inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = vec![
-        (Cow::Borrowed(spec.encoder_outputs_name.as_str()), enc_val),
-        (Cow::Borrowed(spec.targets_name.as_str()), target_val),
-        (
-            Cow::Borrowed(spec.target_length_name.as_str()),
-            target_len_val,
-        ),
-        (Cow::Borrowed(spec.state_1_in.as_str()), hidden_in),
-        (Cow::Borrowed(spec.state_2_in.as_str()), cell_in),
-    ];
-
-    let outputs = decoder_joint
-        .run(inputs)
-        .map_err(|err| ort_err("parakeet decoder_joint inference", &err))?;
+    let outputs = if spec.use_positional_inputs {
+        let inputs: [SessionInputValue<'_>; 5] =
+            [enc_val, target_val, target_len_val, hidden_in, cell_in];
+        decoder_joint.run(inputs)
+    } else {
+        let inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = vec![
+            (Cow::Borrowed(spec.encoder_outputs_name.as_str()), enc_val),
+            (Cow::Borrowed(spec.targets_name.as_str()), target_val),
+            (
+                Cow::Borrowed(spec.target_length_name.as_str()),
+                target_len_val,
+            ),
+            (Cow::Borrowed(spec.state_1_in.as_str()), hidden_in),
+            (Cow::Borrowed(spec.state_2_in.as_str()), cell_in),
+        ];
+        decoder_joint.run(inputs)
+    }
+    .map_err(|err| ort_err("parakeet decoder_joint inference", &err))?;
 
     let logits_val = output_by_name_or_index(&outputs, &spec.outputs_name, 0)?;
     let (_, logits) = logits_val
@@ -576,6 +656,13 @@ fn inspect_decoder_joint(session: &Session) -> Result<DecoderJointSpec, DomainEr
         .and_then(|dim| usize::try_from(dim).ok())
         .filter(|&dim| dim > 0);
 
+    let use_positional_inputs = inputs.len() == 5
+        && inputs[0].name() == enc_in.name()
+        && inputs[1].name() == targets_in.name()
+        && inputs[2].name() == target_len_in.name()
+        && inputs[3].name() == state_1_in.name()
+        && inputs[4].name() == state_2_in.name();
+
     Ok(DecoderJointSpec {
         encoder_outputs_name: enc_in.name().to_string(),
         targets_name: targets_in.name().to_string(),
@@ -590,6 +677,7 @@ fn inspect_decoder_joint(session: &Session) -> Result<DecoderJointSpec, DomainEr
         lstm_layers,
         lstm_hidden,
         expected_encoder_dim,
+        use_positional_inputs,
     })
 }
 
@@ -732,5 +820,86 @@ mod tests {
         );
         engine.unload();
         assert!(!engine.is_loaded());
+    }
+
+    #[tokio::test]
+    async fn audio_exceeding_max_duration_fails_validation_before_loading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = OrtRuntime::new(1, None);
+        let engine = ParakeetSttEngine::new(dir.path().to_path_buf(), runtime);
+
+        let oversized = vec![0.0_f32; MAX_STT_AUDIO_SAMPLES + 1];
+        let err = engine
+            .transcribe(&oversized, Some("en"))
+            .await
+            .expect_err("audio > 600s must be rejected before loading sessions");
+        assert!(
+            matches!(
+                err,
+                DomainError::Validation(ref msg)
+                    if msg == "audio exceeds maximum supported duration of 600s"
+            ),
+            "expected Validation error for >600s audio, got {err:?}"
+        );
+        assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn is_loaded_is_lock_free_while_sessions_mutex_is_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime = OrtRuntime::new(1, None);
+        let engine = ParakeetSttEngine::new(dir.path().to_path_buf(), runtime);
+
+        let guard = engine.sessions.lock().expect("lock sessions");
+        assert!(!engine.is_loaded());
+        engine.loaded.store(true, Ordering::Release);
+        assert!(engine.is_loaded());
+        drop(guard);
+
+        engine.unload();
+        assert!(!engine.is_loaded());
+    }
+
+    #[test]
+    fn windowed_merge_offsets_timestamps_and_skips_empty_windows() {
+        let mut texts = Vec::new();
+        let mut segments = Vec::new();
+
+        merge_window_output(
+            &mut texts,
+            &mut segments,
+            "first chunk".to_string(),
+            vec![TranscriptSegment {
+                start_ms: 80,
+                end_ms: 480,
+                text: "first".to_string(),
+            }],
+            samples_to_ms(0),
+        );
+        merge_window_output(
+            &mut texts,
+            &mut segments,
+            String::new(),
+            Vec::new(),
+            samples_to_ms(STT_WINDOW_SAMPLES),
+        );
+        merge_window_output(
+            &mut texts,
+            &mut segments,
+            "third chunk".to_string(),
+            vec![TranscriptSegment {
+                start_ms: 160,
+                end_ms: 560,
+                text: "third".to_string(),
+            }],
+            samples_to_ms(2 * STT_WINDOW_SAMPLES),
+        );
+
+        assert_eq!(texts.join(" "), "first chunk third chunk");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_ms, 80);
+        assert_eq!(segments[0].end_ms, 480);
+        assert_eq!(segments[1].start_ms, 60_160);
+        assert_eq!(segments[1].end_ms, 60_560);
     }
 }

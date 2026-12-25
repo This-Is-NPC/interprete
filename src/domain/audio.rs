@@ -27,14 +27,6 @@ pub enum AudioFormat {
 }
 
 impl AudioFormat {
-    pub fn content_type(self) -> &'static str {
-        match self {
-            Self::Pcm => "audio/pcm",
-            Self::Wav => "audio/wav",
-            Self::Opus => "audio/ogg; codecs=opus",
-        }
-    }
-
     pub fn parse_loose(raw: &str) -> Result<Self, DomainError> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pcm" | "pcm16" | "raw" | "audio/pcm" => Ok(Self::Pcm),

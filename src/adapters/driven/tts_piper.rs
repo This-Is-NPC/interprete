@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use ndarray::{Array1, Array2};
@@ -9,13 +11,15 @@ use ort::value::Tensor;
 use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::adapters::driven::kokoro_g2p::text_to_ipa;
+use crate::adapters::driven::kokoro_g2p::g2p_pure_rust;
 use crate::adapters::driven::ort_runtime::OrtRuntime;
-use crate::application::ports::{SynthesisOutput, TtsEngine};
-use crate::domain::error::DomainError;
-use crate::domain::voice::{
-    BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceSpec, builtin_base_voices,
+use crate::adapters::driven::tts_common::{
+    sanitize_pcm_samples, try_espeak_ng, validate_speed, validate_voice_name,
 };
+use crate::application::ports::{SynthesisOutput, TtsEngine};
+use crate::domain::audio::split_sentences_clean;
+use crate::domain::error::DomainError;
+use crate::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceSpec, builtin_base_voices};
 
 pub const PIPER_MODEL_ID: &str = "piper-pt-br-faber";
 pub const DEFAULT_PIPER_VOICE: &str = "faber";
@@ -25,6 +29,7 @@ const DEFAULT_NOISE_SCALE: f32 = 0.667;
 const DEFAULT_LENGTH_SCALE: f32 = 1.0;
 const DEFAULT_NOISE_W: f32 = 0.8;
 const DEFAULT_ESPEAK_VOICE: &str = "pt-br";
+const ESPEAK_TIMEOUT: Duration = Duration::from_secs(5);
 
 const PAD_SYMBOL: &str = "_";
 const BOS_SYMBOL: &str = "^";
@@ -153,18 +158,33 @@ impl PiperVoiceConfig {
             ));
         }
         if !self.inference.noise_scale.is_finite()
+            || self.inference.noise_scale < 0.0
             || !self.inference.length_scale.is_finite()
             || self.inference.length_scale <= 0.0
             || !self.inference.noise_w.is_finite()
+            || self.inference.noise_w < 0.0
         {
             return Err(DomainError::Integrity(
-                "piper voice config inference scales must be finite and length_scale > 0".into(),
+                "piper voice config inference scales must be finite with noise_scale >= 0, noise_w >= 0, and length_scale > 0".into(),
             ));
+        }
+        let espeak_voice = self.espeak.voice.trim();
+        if espeak_voice.starts_with('-') || validate_voice_name(espeak_voice).is_err() {
+            return Err(DomainError::Integrity(format!(
+                "piper voice config has invalid espeak.voice '{espeak_voice}'"
+            )));
         }
         if self.phoneme_id_map.is_empty() {
             return Err(DomainError::Integrity(
                 "piper voice config phoneme_id_map cannot be empty".into(),
             ));
+        }
+        for (symbol, ids) in &self.phoneme_id_map {
+            if ids.iter().any(|&id| id < 0) {
+                return Err(DomainError::Integrity(format!(
+                    "piper voice config phoneme_id_map entry '{symbol}' contains negative token ID"
+                )));
+            }
         }
         Ok(())
     }
@@ -183,14 +203,18 @@ impl PiperVoiceConfig {
 
 struct LoadedPiperVoice {
     session: Session,
-    config: PiperVoiceConfig,
+    config: Arc<PiperVoiceConfig>,
     has_sid_input: bool,
 }
+
+type PiperVoiceMap = HashMap<String, Arc<Mutex<LoadedPiperVoice>>>;
 
 pub struct PiperTtsEngine {
     model_dir: PathBuf,
     runtime: OrtRuntime,
-    loaded: Arc<Mutex<HashMap<String, LoadedPiperVoice>>>,
+    voices: Arc<Mutex<PiperVoiceMap>>,
+    loaded: Arc<AtomicBool>,
+    cached_voice_list: Mutex<Option<Vec<BaseVoiceInfo>>>,
 }
 
 impl PiperTtsEngine {
@@ -198,22 +222,11 @@ impl PiperTtsEngine {
         Self {
             model_dir,
             runtime,
-            loaded: Arc::new(Mutex::new(HashMap::new())),
+            voices: Arc::new(Mutex::new(HashMap::new())),
+            loaded: Arc::new(AtomicBool::new(false)),
+            cached_voice_list: Mutex::new(None),
         }
     }
-}
-
-fn validate_voice_name(name: &str) -> Result<&str, DomainError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(DomainError::Validation(format!(
-            "invalid piper voice name '{name}': only ASCII alphanumeric, '_' and '-' are allowed"
-        )));
-    }
-    Ok(name)
 }
 
 fn voice_artifact_paths(model_dir: &Path, voice_name: &str) -> (PathBuf, PathBuf) {
@@ -241,7 +254,7 @@ fn load_piper_voice(
         )));
     }
 
-    let config = PiperVoiceConfig::from_file(&config_path)?;
+    let config = Arc::new(PiperVoiceConfig::from_file(&config_path)?);
     let session = runtime.load_session(&onnx_path)?;
     let has_sid_input = session.inputs().iter().any(|input| input.name() == "sid");
 
@@ -337,15 +350,6 @@ fn push_mapped_symbol(
     ids: &mut Vec<i64>,
     has_phonemes: &mut bool,
 ) -> bool {
-    if let Some(mapped) = config.phoneme_id_map.get(symbol)
-        && !mapped.is_empty()
-    {
-        ids.extend_from_slice(mapped);
-        ids.extend_from_slice(pad_ids);
-        *has_phonemes = true;
-        return true;
-    }
-
     if let Some(aliases) = config.phoneme_map.get(symbol) {
         let mut matched = false;
         for alias in aliases {
@@ -361,6 +365,15 @@ fn push_mapped_symbol(
         if matched {
             return true;
         }
+    }
+
+    if let Some(mapped) = config.phoneme_id_map.get(symbol)
+        && !mapped.is_empty()
+    {
+        ids.extend_from_slice(mapped);
+        ids.extend_from_slice(pad_ids);
+        *has_phonemes = true;
+        return true;
     }
 
     false
@@ -457,43 +470,34 @@ fn encode_ipa_to_ids(ipa: &str, config: &PiperVoiceConfig) -> Vec<i64> {
     ids
 }
 
-fn split_sentences(text: &str) -> Vec<String> {
-    let mut sentences = Vec::new();
-    let mut current = String::new();
-    let mut chars = text.chars().peekable();
+fn is_pure_rust_fallback_voice(espeak_voice: &str) -> bool {
+    let primary = espeak_voice
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(primary.as_str(), "pt" | "en")
+}
 
-    while let Some(ch) = chars.next() {
-        if ch == '\n' {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                sentences.push(trimmed.to_string());
-            }
-            current.clear();
-            continue;
-        }
-        current.push(ch);
-        if matches!(ch, '.' | '!' | '?' | ';' | '…') {
-            while let Some(&next) = chars.peek() {
-                if matches!(next, '.' | '!' | '?' | '"' | '”' | ')') {
-                    current.push(next);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                sentences.push(trimmed.to_string());
-            }
-            current.clear();
-        }
+fn phonemize_piper_fallback(sentence: &str, espeak_voice: &str) -> Result<String, DomainError> {
+    if is_pure_rust_fallback_voice(espeak_voice) {
+        Ok(g2p_pure_rust(sentence, espeak_voice))
+    } else {
+        Err(DomainError::RuntimeUnavailable(format!(
+            "espeak-ng is required to phonemize Piper voice language '{espeak_voice}'"
+        )))
     }
+}
 
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        sentences.push(trimmed.to_string());
+fn phonemize_piper_sentence(sentence: &str, espeak_voice: &str) -> Result<String, DomainError> {
+    let voice = espeak_voice.trim();
+    if let Some(ipa) = try_espeak_ng(voice, sentence, ESPEAK_TIMEOUT)
+        && !ipa.trim().is_empty()
+    {
+        return Ok(ipa);
     }
-    sentences
+    phonemize_piper_fallback(sentence, voice)
 }
 
 fn run_piper_sentence(
@@ -552,14 +556,7 @@ fn run_piper_sentence(
         DomainError::RuntimeUnavailable(format!("piper audio tensor extraction failed: {err}"))
     })?;
 
-    let mut samples = Vec::with_capacity(audio_slice.len());
-    samples.extend(
-        audio_slice
-            .iter()
-            .copied()
-            .map(|s| if s.is_finite() { s } else { 0.0 }),
-    );
-    Ok(samples)
+    Ok(sanitize_pcm_samples(audio_slice))
 }
 
 #[async_trait]
@@ -573,18 +570,31 @@ impl TtsEngine for PiperTtsEngine {
     }
 
     fn is_loaded(&self) -> bool {
-        self.loaded.lock().is_ok_and(|g| !g.is_empty())
+        self.loaded.load(Ordering::Acquire)
     }
 
     fn unload(&self) {
-        if let Ok(mut guard) = self.loaded.lock() {
+        if let Ok(mut guard) = self.voices.lock() {
             guard.clear();
+            self.loaded.store(false, Ordering::Release);
+        }
+        if let Ok(mut guard) = self.cached_voice_list.lock() {
+            *guard = None;
         }
     }
 
     fn list_base_voices(&self) -> Vec<BaseVoiceInfo> {
+        if let Ok(guard) = self.cached_voice_list.lock()
+            && let Some(cached) = guard.as_ref()
+        {
+            return cached.clone();
+        }
+
         let discovered = scan_installed_voices(&self.model_dir);
         if !discovered.is_empty() {
+            if let Ok(mut guard) = self.cached_voice_list.lock() {
+                *guard = Some(discovered.clone());
+            }
             return discovered;
         }
         builtin_base_voices()
@@ -598,42 +608,53 @@ impl TtsEngine for PiperTtsEngine {
         voice: &VoiceSpec,
         text: &str,
         speed_override: Option<f32>,
-        language_override: Option<&str>,
+        _language_override: Option<&str>,
     ) -> Result<SynthesisOutput, DomainError> {
         voice.validate()?;
 
-        let speed = speed_override.unwrap_or(voice.prosody.speed);
-        if !speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            return Err(DomainError::Validation(format!(
-                "speed must be within {MIN_SPEED}..={MAX_SPEED}"
-            )));
-        }
-
+        let speed = validate_speed(speed_override.unwrap_or(voice.prosody.speed))?;
         let voice_name =
             validate_voice_name(voice.voice.as_deref().unwrap_or(DEFAULT_PIPER_VOICE))?.to_string();
-        let lang_override = language_override
-            .map(str::trim)
-            .filter(|lang| !lang.is_empty())
-            .map(ToOwned::to_owned);
         let text_owned = text.to_string();
-        let loaded_arc = Arc::clone(&self.loaded);
+        let voice_map = Arc::clone(&self.voices);
+        let loaded_flag = Arc::clone(&self.loaded);
         let model_dir = self.model_dir.clone();
         let runtime = self.runtime.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut guard = loaded_arc
-                .lock()
-                .map_err(|_| DomainError::Internal("piper session lock poisoned".into()))?;
-            if !guard.contains_key(&voice_name) {
-                let loaded = load_piper_voice(&model_dir, &voice_name, &runtime)?;
-                guard.insert(voice_name.clone(), loaded);
-            }
+            // Outer map lock is held only for lookup/insert; loading runs without holding it.
+            let existing = {
+                let guard = voice_map
+                    .lock()
+                    .map_err(|_| DomainError::Internal("piper voice map lock poisoned".into()))?;
+                guard.get(&voice_name).cloned()
+            };
+            let voice_session = if let Some(handle) = existing {
+                handle
+            } else {
+                let loaded_voice = load_piper_voice(&model_dir, &voice_name, &runtime)?;
+                let mut guard = voice_map
+                    .lock()
+                    .map_err(|_| DomainError::Internal("piper voice map lock poisoned".into()))?;
+                let handle = Arc::clone(
+                    guard
+                        .entry(voice_name.clone())
+                        .or_insert_with(|| Arc::new(Mutex::new(loaded_voice))),
+                );
+                loaded_flag.store(true, Ordering::Release);
+                handle
+            };
 
-            let loaded = guard
-                .get_mut(&voice_name)
-                .ok_or_else(|| DomainError::Internal("piper voice unexpectedly unloaded".into()))?;
-            let sample_rate = loaded.config.audio.sample_rate;
-            let sentences = split_sentences(&text_owned);
+            // Read immutable voice config once so phonemization executes outside every mutex.
+            let config = {
+                let guard = voice_session
+                    .lock()
+                    .map_err(|_| DomainError::Internal("piper session lock poisoned".into()))?;
+                Arc::clone(&guard.config)
+            };
+
+            let sample_rate = config.audio.sample_rate;
+            let sentences = split_sentences_clean(&text_owned);
             if sentences.is_empty() {
                 return Ok(SynthesisOutput {
                     samples: Vec::new(),
@@ -641,19 +662,25 @@ impl TtsEngine for PiperTtsEngine {
                 });
             }
 
-            let lang = lang_override
-                .as_deref()
-                .unwrap_or(loaded.config.espeak.voice.as_str())
-                .to_string();
+            let espeak_voice = config.espeak.voice.trim();
+            let mut encoded_sentences = Vec::with_capacity(sentences.len());
+            for sentence in &sentences {
+                let ipa = phonemize_piper_sentence(sentence, espeak_voice)?;
+                let phoneme_ids = encode_ipa_to_ids(&ipa, &config);
+                if !phoneme_ids.is_empty() {
+                    encoded_sentences.push(phoneme_ids);
+                }
+            }
 
             let mut samples = Vec::new();
-            for sentence in sentences {
-                let ipa = text_to_ipa(&sentence, &lang);
-                let phoneme_ids = encode_ipa_to_ids(&ipa, &loaded.config);
-                if phoneme_ids.is_empty() {
-                    continue;
-                }
-                let chunk = run_piper_sentence(loaded, phoneme_ids, speed)?;
+            for phoneme_ids in encoded_sentences {
+                // Inner voice mutex is held strictly for ONNX inference of this voice.
+                let chunk = {
+                    let mut guard = voice_session
+                        .lock()
+                        .map_err(|_| DomainError::Internal("piper session lock poisoned".into()))?;
+                    run_piper_sentence(&mut guard, phoneme_ids, speed)?
+                };
                 samples.extend(chunk);
             }
 
@@ -760,8 +787,8 @@ mod tests {
         let ids = encode_ipa_to_ids("oˈlã", &config);
         assert_eq!(ids, vec![1, 0, 27, 0, 120, 0, 24, 0, 14, 0, 126, 0, 2]);
 
-        // Full Portuguese text through shared kokoro_g2p::text_to_ipa (including affricate 'dia' -> d + ʒ).
-        let ipa = text_to_ipa("Bom dia, mundo!", "pt-BR");
+        // Full Portuguese text through Piper's phonemization pipeline.
+        let ipa = phonemize_piper_sentence("Bom dia, mundo!", "pt-br").expect("phonemize pt-br");
         assert!(!ipa.is_empty(), "expected non-empty Portuguese IPA");
         let sentence_ids = encode_ipa_to_ids(&ipa, &config);
         assert!(
@@ -778,6 +805,99 @@ mod tests {
             assert_ne!(phoneme, 0);
             assert_eq!(pad, 0);
         }
+    }
+
+    #[test]
+    fn phoneme_map_takes_precedence_over_phoneme_id_map() {
+        let config = PiperVoiceConfig::from_json_str(
+            r#"{
+                "phoneme_map": {
+                    "g": ["ɡ"],
+                    "x": ["k", "s"]
+                },
+                "phoneme_id_map": {
+                    "_": [0],
+                    "^": [1],
+                    "$": [2],
+                    "g": [20],
+                    "ɡ": [67],
+                    "k": [23],
+                    "s": [31],
+                    "x": [99]
+                }
+            }"#,
+        )
+        .expect("parse config");
+
+        // "g" exists in both maps; phoneme_map override ("ɡ" -> 67) must win over direct 20.
+        assert_eq!(encode_ipa_to_ids("g", &config), vec![1, 0, 67, 0, 2]);
+        // Multi-phoneme expansion in phoneme_map ("x" -> ["k", "s"]) must win over direct 99.
+        assert_eq!(encode_ipa_to_ids("x", &config), vec![1, 0, 23, 0, 31, 0, 2]);
+    }
+
+    #[test]
+    fn rejects_negative_inference_scales_negative_token_ids_and_invalid_espeak_voice() {
+        let neg_noise_scale = r#"{
+            "inference": { "noise_scale": -0.1, "length_scale": 1.0, "noise_w": 0.8 },
+            "phoneme_id_map": { "_": [0], "^": [1], "$": [2], "a": [14] }
+        }"#;
+        assert!(matches!(
+            PiperVoiceConfig::from_json_str(neg_noise_scale),
+            Err(DomainError::Integrity(_))
+        ));
+
+        let neg_noise_w = r#"{
+            "inference": { "noise_scale": 0.667, "length_scale": 1.0, "noise_w": -0.5 },
+            "phoneme_id_map": { "_": [0], "^": [1], "$": [2], "a": [14] }
+        }"#;
+        assert!(matches!(
+            PiperVoiceConfig::from_json_str(neg_noise_w),
+            Err(DomainError::Integrity(_))
+        ));
+
+        let neg_token_id = r#"{
+            "phoneme_id_map": { "_": [0], "^": [1], "$": [2], "a": [-3] }
+        }"#;
+        assert!(matches!(
+            PiperVoiceConfig::from_json_str(neg_token_id),
+            Err(DomainError::Integrity(_))
+        ));
+
+        let bad_espeak_voice = r#"{
+            "espeak": { "voice": "--eval" },
+            "phoneme_id_map": { "_": [0], "^": [1], "$": [2], "a": [14] }
+        }"#;
+        assert!(matches!(
+            PiperVoiceConfig::from_json_str(bad_espeak_voice),
+            Err(DomainError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn split_sentences_clean_preserves_decimals_and_versions() {
+        let sentences = split_sentences_clean("O preço é 3.50 reais. Versão v1.0 pronta!");
+        assert_eq!(
+            sentences,
+            vec!["O preço é 3.50 reais.", "Versão v1.0 pronta!"]
+        );
+    }
+
+    #[test]
+    fn pure_rust_fallback_supports_only_portuguese_and_english() {
+        assert!(is_pure_rust_fallback_voice("pt-br"));
+        assert!(is_pure_rust_fallback_voice("pt"));
+        assert!(is_pure_rust_fallback_voice("en-us"));
+        assert!(is_pure_rust_fallback_voice("en_GB"));
+        assert!(!is_pure_rust_fallback_voice("de"));
+        assert!(!is_pure_rust_fallback_voice("fr-fr"));
+        assert!(!is_pure_rust_fallback_voice("ja"));
+
+        assert!(phonemize_piper_fallback("Olá", "pt-br").is_ok());
+        assert!(phonemize_piper_fallback("Hello", "en-us").is_ok());
+        assert!(matches!(
+            phonemize_piper_fallback("Hallo", "de"),
+            Err(DomainError::RuntimeUnavailable(_))
+        ));
     }
 
     #[test]
@@ -846,6 +966,20 @@ mod tests {
         assert_eq!(discovered[0].id, "cadu");
         assert_eq!(discovered[0].engine, TtsEngineKind::Piper);
         assert_eq!(discovered[0].language, "pt-BR");
+
+        // Cached voice list stays warm until unload(), which invalidates the cache.
+        std::fs::write(dir.path().join("faber.onnx"), b"stub").expect("write faber.onnx");
+        std::fs::write(
+            dir.path().join("faber.onnx.json"),
+            sample_pt_br_config_json(),
+        )
+        .expect("write faber.onnx.json");
+        assert_eq!(engine.list_base_voices().len(), 1);
+        engine.unload();
+        let refreshed = engine.list_base_voices();
+        assert_eq!(refreshed.len(), 2);
+        assert_eq!(refreshed[0].id, "cadu");
+        assert_eq!(refreshed[1].id, "faber");
     }
 
     #[tokio::test]

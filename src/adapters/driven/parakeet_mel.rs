@@ -153,15 +153,20 @@ pub fn extract_nemo_mel_128(pcm_16k: &[f32]) -> Array3<f32> {
         return Array3::zeros((1, N_MELS, 0));
     }
 
+    let sanitize = |s: f32| if s.is_finite() { s } else { 0.0 };
+
     let cache = mel_cache();
     let pad = N_FFT / 2;
     let mut padded = vec![0.0_f32; pcm_16k.len() + 2 * pad];
-    padded[pad] = pcm_16k[0];
-    for (dst, pair) in padded[pad + 1..pad + pcm_16k.len()]
+    let mut prev = sanitize(pcm_16k[0]);
+    padded[pad] = prev;
+    for (dst, &sample) in padded[pad + 1..pad + pcm_16k.len()]
         .iter_mut()
-        .zip(pcm_16k.windows(2))
+        .zip(&pcm_16k[1..])
     {
-        *dst = pair[1] - PREEMPHASIS * pair[0];
+        let cur = sanitize(sample);
+        *dst = cur - PREEMPHASIS * prev;
+        prev = cur;
     }
 
     let num_frames = (pcm_16k.len() / HOP_LENGTH) + 1;
@@ -263,6 +268,12 @@ pub fn decode_tdt_step(
         )));
     }
 
+    if !logits.iter().all(|v| v.is_finite()) {
+        return Err(DomainError::RuntimeUnavailable(
+            "Parakeet decoder produced non-finite logits".into(),
+        ));
+    }
+
     let token_logits = &logits[..vocab_size];
     let duration_logits = &logits[vocab_size..];
 
@@ -280,6 +291,15 @@ pub fn decode_tdt_step(
         is_blank,
         duration,
     })
+}
+
+/// Non-blank token emitted by TDT greedy decoding with its half-open encoder frame span
+/// `[start_frame, end_frame)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmittedToken {
+    pub token_id: usize,
+    pub start_frame: usize,
+    pub end_frame: usize,
 }
 
 /// Advances the TDT `(frame_index, symbols_emitted_on_frame)` cursor after a single decode step.
@@ -387,25 +407,29 @@ impl Vocab {
         self.tokens.get(id as usize).map(String::as_str)
     }
 
-    /// Detokenizes `(token_id, encoder_frame_idx)` pairs into full transcript text and
-    /// word-level timestamped segments (`80 ms` per subsampled 8x `FastConformer` frame).
-    pub fn detokenize_pieces(&self, pieces: &[(u32, usize)]) -> (String, Vec<TranscriptSegment>) {
+    /// Detokenizes emitted TDT tokens with `[start_frame, end_frame)` spans into full transcript
+    /// text and word-level timestamped segments (`80 ms` per subsampled 8x `FastConformer` frame).
+    pub fn detokenize_with_timestamps(
+        &self,
+        pieces: &[EmittedToken],
+    ) -> (String, Vec<TranscriptSegment>) {
         let mut segments: Vec<TranscriptSegment> = Vec::new();
         let mut cur_text = String::new();
         let mut cur_start_frame: Option<usize> = None;
         let mut cur_end_frame: usize = 0;
 
-        for &(token_id, frame_idx) in pieces {
-            if token_id == self.blank_id {
+        for &piece in pieces {
+            if piece.token_id == self.blank_id as usize {
                 continue;
             }
-            let Some(raw) = self.token(token_id) else {
+            let Some(raw) = self.tokens.get(piece.token_id).map(String::as_str) else {
                 continue;
             };
             if raw.is_empty() || is_special_token(raw) {
                 continue;
             }
 
+            let piece_end = piece.end_frame.max(piece.start_frame.saturating_add(1));
             let decoded = raw.replace(SENTENCEPIECE_SPACE, " ");
             for ch in decoded.chars() {
                 if ch.is_whitespace() {
@@ -413,13 +437,13 @@ impl Vocab {
                         &mut segments,
                         &mut cur_text,
                         &mut cur_start_frame,
-                        cur_end_frame,
+                        &mut cur_end_frame,
                     );
                 } else {
                     if cur_start_frame.is_none() {
-                        cur_start_frame = Some(frame_idx);
+                        cur_start_frame = Some(piece.start_frame);
                     }
-                    cur_end_frame = frame_idx.max(cur_end_frame);
+                    cur_end_frame = cur_end_frame.max(piece_end);
                     cur_text.push(ch);
                 }
             }
@@ -429,7 +453,7 @@ impl Vocab {
             &mut segments,
             &mut cur_text,
             &mut cur_start_frame,
-            cur_end_frame,
+            &mut cur_end_frame,
         );
 
         let full_text = segments
@@ -446,16 +470,17 @@ fn flush_segment(
     segments: &mut Vec<TranscriptSegment>,
     cur_text: &mut String,
     cur_start_frame: &mut Option<usize>,
-    cur_end_frame: usize,
+    cur_end_frame: &mut usize,
 ) {
     if cur_text.is_empty() {
         return;
     }
-    let start_frame = cur_start_frame.take().unwrap_or(cur_end_frame);
-    let end_frame = cur_end_frame.max(start_frame);
+    let start_frame = cur_start_frame.take().unwrap_or(*cur_end_frame);
+    let end_frame = (*cur_end_frame).max(start_frame.saturating_add(1));
+    *cur_end_frame = 0;
     segments.push(TranscriptSegment {
         start_ms: (start_frame as u64) * ENCODER_FRAME_MS,
-        end_ms: ((end_frame as u64) + 1) * ENCODER_FRAME_MS,
+        end_ms: (end_frame as u64) * ENCODER_FRAME_MS,
         text: std::mem::take(cur_text),
     });
 }
@@ -527,6 +552,22 @@ mod tests {
     }
 
     #[test]
+    fn mel_128_sanitizes_non_finite_pcm_samples() {
+        let mut pcm = vec![0.1_f32; 1_600];
+        pcm[0] = f32::NAN;
+        pcm[42] = f32::INFINITY;
+        pcm[500] = f32::NEG_INFINITY;
+        pcm[1_599] = f32::NAN;
+
+        let mel = extract_nemo_mel_128(&pcm);
+        assert_eq!(mel.shape(), &[1, N_MELS, 11]);
+        assert!(
+            mel.iter().all(|v| v.is_finite()),
+            "mel output must remain finite when input PCM contains NaN/Inf"
+        );
+    }
+
+    #[test]
     fn vocab_parses_indexed_and_plain_formats() {
         let indexed = "<unk> 0\n\u{2581}hello 1\n\u{2581}world 2\n<blk> 3\n";
         let vocab = Vocab::parse(indexed).expect("parse indexed vocab");
@@ -556,17 +597,49 @@ ld 5
 ";
         let vocab = Vocab::parse(raw).expect("parse vocab");
         let pieces = vec![
-            (7, 0), // blank skipped
-            (1, 1), // "▁Hel" @ frame 1
-            (2, 2), // "lo" @ frame 2
-            (3, 2), // "," @ frame 2
-            (0, 3), // <unk> skipped
-            (4, 5), // "▁wor" @ frame 5
-            (5, 6), // "ld" @ frame 6
-            (6, 7), // "!" @ frame 7
+            EmittedToken {
+                token_id: 7,
+                start_frame: 0,
+                end_frame: 1,
+            }, // blank skipped
+            EmittedToken {
+                token_id: 1,
+                start_frame: 1,
+                end_frame: 2,
+            }, // "▁Hel" @ frame 1..2
+            EmittedToken {
+                token_id: 2,
+                start_frame: 2,
+                end_frame: 3,
+            }, // "lo" @ frame 2..3
+            EmittedToken {
+                token_id: 3,
+                start_frame: 2,
+                end_frame: 3,
+            }, // "," @ frame 2..3
+            EmittedToken {
+                token_id: 0,
+                start_frame: 3,
+                end_frame: 4,
+            }, // <unk> skipped
+            EmittedToken {
+                token_id: 4,
+                start_frame: 5,
+                end_frame: 6,
+            }, // "▁wor" @ frame 5..6
+            EmittedToken {
+                token_id: 5,
+                start_frame: 6,
+                end_frame: 7,
+            }, // "ld" @ frame 6..7
+            EmittedToken {
+                token_id: 6,
+                start_frame: 7,
+                end_frame: 8,
+            }, // "!" @ frame 7..8
         ];
 
-        let (text, segments) = vocab.detokenize_pieces(&pieces);
+        let (text, segments) = vocab.detokenize_with_timestamps(&pieces);
         assert_eq!(text, "Hello, world!");
         assert_eq!(segments.len(), 2);
 
@@ -577,6 +650,61 @@ ld 5
         assert_eq!(segments[1].text, "world!");
         assert_eq!(segments[1].start_ms, 400);
         assert_eq!(segments[1].end_ms, 640);
+    }
+
+    #[test]
+    fn detokenize_uses_predicted_tdt_duration_for_end_ms() {
+        let raw = "<unk> 0\n\u{2581}hello 1\n\u{2581}world 2\n<blk> 3\n";
+        let vocab = Vocab::parse(raw).expect("parse vocab");
+        let pieces = vec![
+            // Frame 2 with predicted duration 4 -> end_frame = 6 -> end_ms = 6 * 80 = 480 ms.
+            EmittedToken {
+                token_id: 1,
+                start_frame: 2,
+                end_frame: 6,
+            },
+            // Subsequent word at earlier/distinct frame span confirms cur_end_frame resets on flush.
+            EmittedToken {
+                token_id: 2,
+                start_frame: 6,
+                end_frame: 9,
+            },
+        ];
+
+        let (text, segments) = vocab.detokenize_with_timestamps(&pieces);
+        assert_eq!(text, "hello world");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].start_ms, 160);
+        assert_eq!(segments[0].end_ms, 480);
+        assert_eq!(segments[1].start_ms, 480);
+        assert_eq!(segments[1].end_ms, 720);
+    }
+
+    #[test]
+    fn tdt_step_rejects_non_finite_logits() {
+        let mut nan_token = vec![0.0_f32; 9];
+        nan_token[2] = f32::NAN;
+        let err = decode_tdt_step(&nan_token, 4, 3).expect_err("NaN token logit must fail");
+        assert!(
+            matches!(err, DomainError::RuntimeUnavailable(_)),
+            "expected RuntimeUnavailable, got {err:?}"
+        );
+
+        let mut inf_dur = vec![0.0_f32; 9];
+        inf_dur[4 + 1] = f32::INFINITY;
+        let err = decode_tdt_step(&inf_dur, 4, 3).expect_err("Inf duration logit must fail");
+        assert!(
+            matches!(err, DomainError::RuntimeUnavailable(_)),
+            "expected RuntimeUnavailable, got {err:?}"
+        );
+
+        let mut neg_inf = vec![0.0_f32; 9];
+        neg_inf[0] = f32::NEG_INFINITY;
+        let err = decode_tdt_step(&neg_inf, 4, 3).expect_err("-Inf logit must fail");
+        assert!(
+            matches!(err, DomainError::RuntimeUnavailable(_)),
+            "expected RuntimeUnavailable, got {err:?}"
+        );
     }
 
     #[test]

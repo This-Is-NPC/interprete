@@ -41,17 +41,6 @@ impl DomainError {
         }
     }
 
-    pub fn http_status(&self) -> u16 {
-        match self {
-            Self::Validation(_) => 400,
-            Self::Unauthorized(_) => 401,
-            Self::NotFound(_) => 404,
-            Self::CapacityExhausted(_) => 429,
-            Self::ModelNotInstalled(_) | Self::RuntimeUnavailable(_) => 503,
-            Self::Integrity(_) | Self::Internal(_) => 500,
-        }
-    }
-
     pub fn recoverable(&self) -> bool {
         !matches!(self, Self::Unauthorized(_) | Self::Internal(_))
     }

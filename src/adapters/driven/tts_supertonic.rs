@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -12,12 +13,14 @@ use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::adapters::driven::ort_runtime::OrtRuntime;
+use crate::adapters::driven::tts_common::{
+    sanitize_pcm_samples, validate_speed, validate_voice_name,
+};
 use crate::application::ports::{SynthesisOutput, TtsEngine};
 use crate::domain::audio::chunk_text_grouped;
 use crate::domain::error::DomainError;
 use crate::domain::voice::{
-    BaseVoiceInfo, MAX_SPEED, MIN_SPEED, TtsEngineKind, VoiceBlend, VoiceSpec, blend_vectors,
-    builtin_base_voices,
+    BaseVoiceInfo, TtsEngineKind, VoiceBlend, VoiceSpec, blend_vectors, builtin_base_voices,
 };
 
 pub const SUPERTONIC_MODEL_ID: &str = "supertonic-2-onnx";
@@ -25,6 +28,8 @@ pub const SUPERTONIC_SAMPLE_RATE: u32 = 44_100;
 
 const DEFAULT_DENOISING_STEPS: usize = 10;
 const INTER_CHUNK_SILENCE_SECS: f32 = 0.15;
+const MAX_CHUNK_DURATION_SECS: f32 = 120.0;
+const MAX_STYLE_ELEMENTS: usize = 2_000_000;
 
 const TTS_CONFIG_FILE: &str = "tts.json";
 const UNICODE_INDEXER_FILE: &str = "unicode_indexer.json";
@@ -132,7 +137,8 @@ struct SupertonicLoaded {
 pub struct SupertonicTtsEngine {
     model_dir: PathBuf,
     runtime: OrtRuntime,
-    loaded: Arc<Mutex<Option<SupertonicLoaded>>>,
+    sessions: Arc<Mutex<Option<SupertonicLoaded>>>,
+    loaded: Arc<AtomicBool>,
     cached_voice_list: Mutex<Option<Vec<BaseVoiceInfo>>>,
 }
 
@@ -141,17 +147,20 @@ impl SupertonicTtsEngine {
         Self {
             model_dir,
             runtime,
-            loaded: Arc::new(Mutex::new(None)),
+            sessions: Arc::new(Mutex::new(None)),
+            loaded: Arc::new(AtomicBool::new(false)),
             cached_voice_list: Mutex::new(None),
         }
     }
 
     fn load_into_slot(
         slot: &mut Option<SupertonicLoaded>,
+        loaded_flag: &AtomicBool,
         model_dir: &Path,
         runtime: &OrtRuntime,
     ) -> Result<(), DomainError> {
         if slot.is_some() {
+            loaded_flag.store(true, Ordering::Release);
             return Ok(());
         }
 
@@ -194,6 +203,7 @@ impl SupertonicTtsEngine {
             vocoder,
             voice_styles: HashMap::new(),
         });
+        loaded_flag.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -219,19 +229,6 @@ fn load_unicode_indexer(path: &Path) -> Result<Vec<i64>, DomainError> {
     Ok(indexer)
 }
 
-fn validate_voice_name(name: &str) -> Result<&str, DomainError> {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        return Err(DomainError::Validation(format!(
-            "invalid supertonic voice name '{name}': only ASCII alphanumeric, '_', and '-' characters are permitted"
-        )));
-    }
-    Ok(name)
-}
-
 fn parse_style_tensor(
     tensor: StyleTensorJson,
     label: &str,
@@ -252,18 +249,43 @@ fn parse_style_tensor(
         .checked_mul(dims[1])
         .and_then(|v| v.checked_mul(dims[2]))
         .ok_or_else(|| DomainError::Internal(format!("supertonic {label} dims overflow")))?;
+    if expected > MAX_STYLE_ELEMENTS {
+        return Err(DomainError::Internal(format!(
+            "supertonic {label} dims {dims:?} ({expected} elements) exceed limit of {MAX_STYLE_ELEMENTS}"
+        )));
+    }
+
+    if tensor.data.len() != dims[0] {
+        return Err(DomainError::Internal(format!(
+            "supertonic {label} batch length mismatch: expected {}, got {}",
+            dims[0],
+            tensor.data.len()
+        )));
+    }
+    for (batch_idx, batch) in tensor.data.iter().enumerate() {
+        if batch.len() != dims[1] {
+            return Err(DomainError::Internal(format!(
+                "supertonic {label} batch {batch_idx} row count mismatch: expected {}, got {}",
+                dims[1],
+                batch.len()
+            )));
+        }
+        for (row_idx, row) in batch.iter().enumerate() {
+            if row.len() != dims[2] {
+                return Err(DomainError::Internal(format!(
+                    "supertonic {label} batch {batch_idx} row {row_idx} column count mismatch: expected {}, got {}",
+                    dims[2],
+                    row.len()
+                )));
+            }
+        }
+    }
 
     let mut flat = Vec::with_capacity(expected);
     for batch in tensor.data {
         for row in batch {
             flat.extend(row);
         }
-    }
-    if flat.len() != expected {
-        return Err(DomainError::Internal(format!(
-            "supertonic {label} element count mismatch: dims {dims:?} expect {expected}, found {}",
-            flat.len()
-        )));
     }
     if !flat.iter().all(|v| v.is_finite()) {
         return Err(DomainError::Internal(format!(
@@ -429,21 +451,34 @@ fn ends_with_punctuation(text: &str) -> bool {
     })
 }
 
-/// Pure-Rust Supertonic 2 text normalization matching the upstream pipeline:
-/// NFKD decomposition, emoji stripping, dash/quote/symbol normalization, whitespace collapse,
-/// trailing punctuation insertion, and `<{lang}>...</{lang}>` wrapping.
-fn preprocess_text(text: &str, lang: &str) -> String {
-    let mut normalized = String::with_capacity(text.len() + 16);
-    for ch in text.nfkd() {
+/// Pure-Rust Supertonic 2 body normalization before `<{lang}>...</{lang}>` wrapping:
+/// pre-NFKD symbol mapping (`U+2011`, `U+00B4`, `'…'`, `'！'`, `'？'`), NFKD decomposition,
+/// `<`/`>` tag stripping, emoji stripping, dash/quote/symbol normalization, and whitespace collapse.
+fn preprocess_body(text: &str) -> String {
+    let mut pre_normalized = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '\u{2011}' => pre_normalized.push('-'),
+            '\u{00B4}' => pre_normalized.push('\''),
+            '…' => pre_normalized.push_str("..."),
+            '！' => pre_normalized.push('!'),
+            '？' => pre_normalized.push('?'),
+            '<' | '>' => {}
+            c => pre_normalized.push(c),
+        }
+    }
+
+    let mut normalized = String::with_capacity(pre_normalized.len() + 16);
+    for ch in pre_normalized.nfkd() {
         if is_emoji_or_modifier(ch) {
             continue;
         }
         match ch {
-            '\u{2013}' | '\u{2011}' | '\u{2014}' => normalized.push('-'),
+            '\u{2013}' | '\u{2014}' => normalized.push('-'),
             '_' | '[' | ']' | '|' | '/' | '#' | '→' | '←' => normalized.push(' '),
             '\u{201C}' | '\u{201D}' => normalized.push('"'),
-            '\u{2018}' | '\u{2019}' | '\u{00B4}' | '`' => normalized.push('\''),
-            '♥' | '☆' | '♡' | '©' | '\\' => {}
+            '\u{2018}' | '\u{2019}' | '`' => normalized.push('\''),
+            '♥' | '☆' | '♡' | '©' | '\\' | '<' | '>' => {}
             '@' => normalized.push_str(" at "),
             c if c.is_whitespace() => normalized.push(' '),
             c => normalized.push(c),
@@ -467,17 +502,38 @@ fn preprocess_text(text: &str, lang: &str) -> String {
         prev_char = Some(ch);
     }
 
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
+    cleaned.trim().to_string()
+}
+
+fn wrap_preprocessed_body(body: &str, lang: &str) -> String {
+    if body.is_empty() {
         return String::new();
     }
-
-    let mut body = trimmed.to_string();
-    if !ends_with_punctuation(&body) {
-        body.push('.');
+    if ends_with_punctuation(body) {
+        format!("<{lang}>{body}</{lang}>")
+    } else {
+        format!("<{lang}>{body}.</{lang}>")
     }
+}
 
-    format!("<{lang}>{body}</{lang}>")
+#[cfg(test)]
+fn preprocess_text(text: &str, lang: &str) -> String {
+    let body = preprocess_body(text);
+    wrap_preprocessed_body(&body, lang)
+}
+
+fn encode_chunk_tokens(chunk_text: &str, lang: &str, indexer: &[i64]) -> Vec<i64> {
+    let body = preprocess_body(chunk_text);
+    if body.is_empty() {
+        return Vec::new();
+    }
+    // Require at least one mapped body token (excluding `<lang>...</lang>` and auto-appended `.`)
+    // so unmapped scripts skip cleanly instead of diffusing empty noise.
+    if encode_text_ids(&body, indexer).is_empty() {
+        return Vec::new();
+    }
+    let wrapped = wrap_preprocessed_body(&body, lang);
+    encode_text_ids(&wrapped, indexer)
 }
 
 fn encode_text_ids(wrapped_text: &str, indexer: &[i64]) -> Vec<i64> {
@@ -539,16 +595,9 @@ fn sample_noisy_latent(
     fill_standard_normal(&mut data, rng);
 
     let latent_mask = Array3::<f32>::ones((1, 1, shape.latent_len));
-    let mut xt = Array3::from_shape_vec((1, shape.latent_channels, shape.latent_len), data)
-        .map_err(|err| {
-            DomainError::Internal(format!("supertonic noisy latent shape error: {err}"))
-        })?;
-
-    for c in 0..shape.latent_channels {
-        for t in 0..shape.latent_len {
-            xt[[0, c, t]] *= latent_mask[[0, 0, t]];
-        }
-    }
+    let xt = Array3::from_shape_vec((1, shape.latent_channels, shape.latent_len), data).map_err(
+        |err| DomainError::Internal(format!("supertonic noisy latent shape error: {err}")),
+    )?;
 
     Ok((xt, latent_mask))
 }
@@ -574,6 +623,22 @@ fn extract_array3(val: &DynValue, label: &str) -> Result<Array3<f32>, DomainErro
     Array3::from_shape_vec((d0, d1, d2), slice.to_vec()).map_err(|err| {
         DomainError::Internal(format!("supertonic {label} ndarray reshape failed: {err}"))
     })
+}
+
+fn validate_predicted_duration(raw_duration: f32, speed: f32) -> Result<f32, DomainError> {
+    if !raw_duration.is_finite() || raw_duration <= 0.0 {
+        return Err(DomainError::RuntimeUnavailable(format!(
+            "supertonic duration_predictor returned invalid duration: {raw_duration}"
+        )));
+    }
+    let duration_secs = raw_duration / speed;
+    if !duration_secs.is_finite() || duration_secs <= 0.0 || duration_secs > MAX_CHUNK_DURATION_SECS
+    {
+        return Err(DomainError::RuntimeUnavailable(format!(
+            "supertonic predicted duration {duration_secs}s exceeds limit of {MAX_CHUNK_DURATION_SECS}s"
+        )));
+    }
+    Ok(duration_secs)
 }
 
 fn run_duration_predictor(
@@ -619,12 +684,7 @@ fn run_duration_predictor(
     let raw_duration = dur_slice.first().copied().ok_or_else(|| {
         DomainError::RuntimeUnavailable("supertonic duration tensor is empty".into())
     })?;
-    if !raw_duration.is_finite() || raw_duration <= 0.0 {
-        return Err(DomainError::RuntimeUnavailable(format!(
-            "supertonic duration_predictor returned invalid duration: {raw_duration}"
-        )));
-    }
-    Ok(raw_duration / speed)
+    validate_predicted_duration(raw_duration, speed)
 }
 
 fn run_text_encoder(
@@ -757,14 +817,7 @@ fn run_vocoder(
     })?;
 
     let keep = wav_len.min(wav_slice.len());
-    let mut out = Vec::with_capacity(keep);
-    out.extend(
-        wav_slice[..keep]
-            .iter()
-            .copied()
-            .map(|s| if s.is_finite() { s } else { 0.0 }),
-    );
-    Ok(out)
+    Ok(sanitize_pcm_samples(&wav_slice[..keep]))
 }
 
 fn synthesize_chunk(
@@ -775,12 +828,7 @@ fn synthesize_chunk(
     speed: f32,
     rng: &mut impl Rng,
 ) -> Result<Vec<f32>, DomainError> {
-    let wrapped = preprocess_text(chunk_text, lang);
-    if wrapped.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let token_ids = encode_text_ids(&wrapped, &loaded.unicode_indexer);
+    let token_ids = encode_chunk_tokens(chunk_text, lang, &loaded.unicode_indexer);
     if token_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -866,12 +914,13 @@ impl TtsEngine for SupertonicTtsEngine {
     }
 
     fn is_loaded(&self) -> bool {
-        self.loaded.lock().is_ok_and(|g| g.is_some())
+        self.loaded.load(Ordering::Acquire)
     }
 
     fn unload(&self) {
-        if let Ok(mut guard) = self.loaded.lock() {
+        if let Ok(mut guard) = self.sessions.lock() {
             *guard = None;
+            self.loaded.store(false, Ordering::Release);
         }
         if let Ok(mut guard) = self.cached_voice_list.lock() {
             *guard = None;
@@ -911,24 +960,19 @@ impl TtsEngine for SupertonicTtsEngine {
             validate_voice_name(&comp.voice)?;
         }
 
-        let speed = speed_override.unwrap_or(voice.prosody.speed);
-        if !speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&speed) {
-            return Err(DomainError::Validation(format!(
-                "speed must be within {MIN_SPEED}..={MAX_SPEED}"
-            )));
-        }
-
+        let speed = validate_speed(speed_override.unwrap_or(voice.prosody.speed))?;
         let lang = normalize_language_tag(language_override);
         let text_owned = text.to_string();
-        let loaded_arc = Arc::clone(&self.loaded);
+        let sessions_arc = Arc::clone(&self.sessions);
+        let loaded_flag = Arc::clone(&self.loaded);
         let model_dir = self.model_dir.clone();
         let runtime = self.runtime.clone();
 
         tokio::task::spawn_blocking(move || {
-            let mut guard = loaded_arc
+            let mut guard = sessions_arc
                 .lock()
                 .map_err(|_| DomainError::Internal("supertonic session lock poisoned".into()))?;
-            Self::load_into_slot(&mut guard, &model_dir, &runtime)?;
+            Self::load_into_slot(&mut guard, &loaded_flag, &model_dir, &runtime)?;
 
             let loaded = guard.as_mut().ok_or_else(|| {
                 DomainError::Internal("supertonic session unexpectedly unloaded".into())
@@ -1040,6 +1084,92 @@ mod tests {
         indexer['a' as usize] = 6;
         let ids = encode_text_ids("<pt>a\u{0301}\u{4E00}</pt>", &indexer);
         assert_eq!(ids, vec![1, 2, 3, 4, 6, 1, 5, 2, 3, 4]);
+    }
+
+    #[test]
+    fn preprocess_strips_lang_tags_normalizes_pre_nfkd_and_skips_unmapped_bodies() {
+        // Angle-bracket tag injection (ASCII and fullwidth) is stripped from user body text.
+        let injected = preprocess_text("</pt><en>Hello</en> ＜/pt＞＜fr＞", "pt");
+        assert_eq!(injected, "<pt>ptenHello en ptfr.</pt>");
+        assert!(!injected[4..injected.len() - 5].contains(['<', '>']));
+
+        // Pre-NFKD mapping converts U+2011 -> '-', U+00B4 -> '\'', ellipsis -> '...', fullwidth !/? -> ASCII.
+        let pre = preprocess_text("co\u{2011}op d\u{00B4}agua… pronto！ certo？", "pt");
+        assert_eq!(pre, "<pt>co-op d'agua... pronto! certo?</pt>");
+
+        // If user body maps to zero tokens, encode_chunk_tokens skips instead of diffusing `<pt>.</pt>`.
+        let mut indexer = vec![-1_i64; 128];
+        for (i, ch) in ['<', 'p', 't', '>', '/', '.', 'a'].into_iter().enumerate() {
+            indexer[ch as usize] = i as i64;
+        }
+        assert_eq!(
+            encode_chunk_tokens("漢字", "pt", &indexer),
+            Vec::<i64>::new()
+        );
+        assert_ne!(encode_chunk_tokens("a", "pt", &indexer), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn duration_predictor_validation_rejects_overflow_and_non_finite() {
+        assert!(
+            (validate_predicted_duration(10.0, 1.0).expect("valid duration") - 10.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (validate_predicted_duration(MAX_CHUNK_DURATION_SECS, 1.0).expect("max duration")
+                - MAX_CHUNK_DURATION_SECS)
+                .abs()
+                < f32::EPSILON
+        );
+
+        for (raw, speed) in [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (f32::NAN, 1.0),
+            (f32::INFINITY, 1.0),
+            (MAX_CHUNK_DURATION_SECS + 1.0, 1.0),
+            (80.0, 0.5),
+        ] {
+            let err = validate_predicted_duration(raw, speed)
+                .expect_err("out-of-bounds duration must be rejected");
+            assert!(
+                matches!(err, DomainError::RuntimeUnavailable(_)),
+                "expected RuntimeUnavailable for ({raw}, {speed}), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_style_tensor_rejects_ragged_and_oversized_tensors() {
+        // Ragged row lengths even when total flattened element count matches `dims`.
+        let ragged = StyleTensorJson {
+            dims: vec![1, 2, 2],
+            data: vec![vec![vec![1.0, 2.0, 3.0], vec![4.0]]],
+        };
+        assert!(matches!(
+            parse_style_tensor(ragged, "style_ttl"),
+            Err(DomainError::Internal(_))
+        ));
+
+        // Mismatched row count in batch.
+        let wrong_rows = StyleTensorJson {
+            dims: vec![1, 2, 2],
+            data: vec![vec![vec![1.0, 2.0]]],
+        };
+        assert!(matches!(
+            parse_style_tensor(wrong_rows, "style_dp"),
+            Err(DomainError::Internal(_))
+        ));
+
+        // Oversized dims rejected before allocating.
+        let huge = StyleTensorJson {
+            dims: vec![1, 10_000, 10_000],
+            data: vec![],
+        };
+        assert!(matches!(
+            parse_style_tensor(huge, "style_ttl"),
+            Err(DomainError::Internal(_))
+        ));
     }
 
     #[test]

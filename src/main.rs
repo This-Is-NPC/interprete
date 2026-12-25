@@ -1,8 +1,12 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
-use interprete::adapters::driving::cli::{Cli, Commands, ModelsAction, VoicesAction};
+use interprete::adapters::driving::cli::{
+    Cli, CliAudioFormat, Commands, ModelsAction, VoicesAction,
+};
 use interprete::adapters::driving::http::{serve_tcp, serve_unix};
 use interprete::application::audio_service::SpeechRequest;
 use interprete::composition::app::{AppContainer, init_tracing};
@@ -25,7 +29,7 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<(), DomainError> {
     let mut cfg = AppConfig::load(cli.config.as_deref())?;
-    if let Some(dir) = cli.data_dir {
+    if let Some(dir) = cli.data_dir.filter(|d| !d.as_os_str().is_empty()) {
         cfg.storage.data_dir = Some(dir);
     }
 
@@ -42,7 +46,7 @@ async fn run(cli: Cli) -> Result<(), DomainError> {
             voice,
             format,
             output,
-        } => run_speak(cfg, text, voice, &format, output).await,
+        } => run_speak(cfg, text, voice, format, output).await,
         Commands::Doctor { json } => run_doctor(cfg, json),
     }
 }
@@ -54,22 +58,32 @@ async fn run_serve(
     auth_token: Option<String>,
 ) -> Result<(), DomainError> {
     init_tracing();
-    if socket.is_some() {
-        cfg.server.socket = socket;
+    if let Some(sock) = socket.filter(|p| !p.as_os_str().is_empty()) {
+        cfg.server.socket = Some(sock);
+        cfg.server.listen = None;
     }
-    if listen.is_some() {
-        cfg.server.listen = listen;
+    if let Some(addr) = listen
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.server.listen = Some(addr);
     }
-    if auth_token.is_some() {
-        cfg.server.auth_token = auth_token;
+    if let Some(tok) = auth_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        cfg.server.auth_token = Some(tok);
     }
 
     let target = cfg.resolve_and_validate_bind()?;
     let app = AppContainer::build(cfg);
-    let _eviction = app.spawn_idle_eviction();
+    app.models
+        .preload_installed(&app.config.runtime.preload)
+        .await;
+    let mut eviction = app.spawn_idle_eviction();
     let state = app.http_state();
 
-    match target {
+    let result = match target {
         BindTarget::Tcp(addr) => {
             tracing::info!(target: "interprete::server", listen = %addr, "starting TCP server");
             serve_tcp(addr, state).await
@@ -78,7 +92,17 @@ async fn run_serve(
             tracing::info!(target: "interprete::server", socket = %path.display(), "starting Unix socket server");
             serve_unix(&path, state).await
         }
+    };
+
+    app.shutdown.cancel();
+    if tokio::time::timeout(Duration::from_secs(2), &mut eviction)
+        .await
+        .is_err()
+    {
+        eviction.abort();
     }
+
+    result
 }
 
 async fn run_models(cfg: AppConfig, action: ModelsAction) -> Result<(), DomainError> {
@@ -150,16 +174,26 @@ fn run_voices(cfg: AppConfig, action: VoicesAction) -> Result<(), DomainError> {
 async fn run_speak(
     cfg: AppConfig,
     text: String,
-    voice: String,
-    format: &str,
+    voice: Option<String>,
+    format: CliAudioFormat,
     output: Option<PathBuf>,
 ) -> Result<(), DomainError> {
+    let Some(output_path) = output.filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(DomainError::Validation(
+            "--output PATH or --output - is required".into(),
+        ));
+    };
+
+    let resolved_voice = voice
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| cfg.defaults.tts_voice.clone());
     let app = AppContainer::build(cfg);
-    let fmt = AudioFormat::parse_loose(format)?;
+    let fmt = AudioFormat::from(format);
     let bytes = app
         .audio
         .synthesize_speech(SpeechRequest {
-            voice: VoiceSpec::from_base_voice(voice),
+            voice: VoiceSpec::from_base_voice(resolved_voice),
             input: text,
             response_format: fmt,
             speed: None,
@@ -167,13 +201,21 @@ async fn run_speak(
             fx: None,
         })
         .await?;
-    if let Some(path) = output {
-        tokio::fs::write(&path, &bytes)
+
+    if output_path.as_os_str() == "-" {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(&bytes)
+            .map_err(|e| DomainError::Internal(format!("write stdout failed: {e}")))?;
+        stdout
+            .flush()
+            .map_err(|e| DomainError::Internal(format!("flush stdout failed: {e}")))?;
+        eprintln!("Wrote {} bytes to stdout", bytes.len());
+    } else {
+        tokio::fs::write(&output_path, &bytes)
             .await
             .map_err(|e| DomainError::Internal(e.to_string()))?;
-        println!("Wrote {} bytes to {}", bytes.len(), path.display());
-    } else {
-        println!("Synthesized {} bytes ({})", bytes.len(), fmt.content_type());
+        eprintln!("Wrote {} bytes to {}", bytes.len(), output_path.display());
     }
     Ok(())
 }

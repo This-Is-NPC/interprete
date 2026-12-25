@@ -17,7 +17,6 @@ pub struct ModelsListResponse {
 pub struct ModelPullResponse {
     pub id: String,
     pub installed: bool,
-    pub path: String,
 }
 
 pub async fn health(State(state): State<HttpState>) -> Json<HealthReport> {
@@ -39,10 +38,9 @@ pub async fn pull_model(
     State(state): State<HttpState>,
     Path(id): Path<String>,
 ) -> Result<Json<ModelPullResponse>, ApiError> {
-    let dir = state.models.pull(&id).await?;
+    let _ = state.models.pull(&id).await?;
     Ok(Json(ModelPullResponse {
         id,
         installed: true,
-        path: dir.to_string_lossy().into_owned(),
     }))
 }

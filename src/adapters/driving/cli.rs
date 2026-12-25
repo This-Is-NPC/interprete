@@ -1,6 +1,25 @@
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::domain::audio::AudioFormat;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CliAudioFormat {
+    Wav,
+    Pcm,
+    Opus,
+}
+
+impl From<CliAudioFormat> for AudioFormat {
+    fn from(value: CliAudioFormat) -> Self {
+        match value {
+            CliAudioFormat::Wav => Self::Wav,
+            CliAudioFormat::Pcm => Self::Pcm,
+            CliAudioFormat::Opus => Self::Opus,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -26,11 +45,11 @@ pub enum Commands {
     /// Start the HTTP + WebSocket daemon
     Serve {
         /// Unix domain socket path
-        #[arg(long, env = "INTERPRETE_SOCKET")]
+        #[arg(long, env = "INTERPRETE_SOCKET", conflicts_with = "listen")]
         socket: Option<PathBuf>,
 
-        /// TCP bind address (e.g. 127.0.0.1:7740); overrides --socket
-        #[arg(long, env = "INTERPRETE_LISTEN")]
+        /// TCP bind address (e.g. 127.0.0.1:7740)
+        #[arg(long, env = "INTERPRETE_LISTEN", conflicts_with = "socket")]
         listen: Option<String>,
 
         /// Bearer authentication token (required for non-loopback TCP binds)
@@ -50,21 +69,21 @@ pub enum Commands {
         action: VoicesAction,
     },
 
-    /// Synthesize text directly to an audio file (stateless)
+    /// Synthesize text directly to an audio file or stdout (`-`) (stateless)
     Speak {
         /// Text to synthesize
         #[arg(long)]
         text: String,
 
-        /// Base voice ID (e.g. `M1`, `F1`, `default_pt`, `faber`, `pm_alex`)
-        #[arg(long, default_value = "M1")]
-        voice: String,
+        /// Base voice ID (defaults to `defaults.tts_voice` in config)
+        #[arg(long)]
+        voice: Option<String>,
 
         /// Output format (wav, pcm, opus)
-        #[arg(long, default_value = "wav")]
-        format: String,
+        #[arg(long, value_enum, default_value_t = CliAudioFormat::Wav)]
+        format: CliAudioFormat,
 
-        /// Optional output file path
+        /// Output file path, or `-` to write raw audio bytes to stdout
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -99,4 +118,72 @@ pub enum VoicesAction {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serve_rejects_conflicting_socket_and_listen() {
+        let res = Cli::try_parse_from([
+            "interprete",
+            "serve",
+            "--socket",
+            "/tmp/interprete.sock",
+            "--listen",
+            "127.0.0.1:7740",
+        ]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn speak_uses_typed_audio_format_and_optional_voice() {
+        let cli = Cli::try_parse_from(["interprete", "speak", "--text", "hello"]).unwrap();
+        match cli.command {
+            Commands::Speak {
+                text,
+                voice,
+                format,
+                output,
+            } => {
+                assert_eq!(text, "hello");
+                assert!(voice.is_none());
+                assert_eq!(format, CliAudioFormat::Wav);
+                assert!(output.is_none());
+            }
+            _ => panic!("expected Speak command"),
+        }
+
+        let cli_opus = Cli::try_parse_from([
+            "interprete",
+            "speak",
+            "--text",
+            "hello",
+            "--format",
+            "opus",
+            "--output",
+            "-",
+        ])
+        .unwrap();
+        match cli_opus.command {
+            Commands::Speak { format, output, .. } => {
+                assert_eq!(format, CliAudioFormat::Opus);
+                assert_eq!(output, Some(PathBuf::from("-")));
+            }
+            _ => panic!("expected Speak command"),
+        }
+
+        let invalid = Cli::try_parse_from([
+            "interprete",
+            "speak",
+            "--text",
+            "hello",
+            "--format",
+            "mp3",
+            "--output",
+            "-",
+        ]);
+        assert!(invalid.is_err());
+    }
 }

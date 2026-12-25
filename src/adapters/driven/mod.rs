@@ -1,10 +1,12 @@
 pub mod kokoro_g2p;
 pub mod model_cache;
+pub mod npy;
 pub mod opus_codec;
 pub mod ort_runtime;
 pub mod parakeet_mel;
 pub mod pocket_tokenizer;
 pub mod stt_parakeet;
+pub mod tts_common;
 pub mod tts_kokoro;
 pub mod tts_piper;
 pub mod tts_pocket;
