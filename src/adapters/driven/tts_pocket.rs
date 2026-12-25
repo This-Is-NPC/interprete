@@ -32,14 +32,25 @@ const DEFAULT_MAX_SPEAKER_CACHE_ENTRIES: usize = 32;
 const DEFAULT_LATENT_DIM: usize = 32;
 const DEFAULT_EMBED_DIM: usize = 1024;
 const DEFAULT_BOS_BEFORE_VOICE_FILE: &str = "bos_before_voice.npy";
-const FLOW_MATCHING_STEPS: usize = 8;
+const FLOW_MATCHING_STEPS: usize = 1;
 const FLOW_TEMPERATURE: f32 = 0.7;
 const EOS_LOGIT_THRESHOLD: f32 = -4.0;
 const DEFAULT_FRAMES_AFTER_EOS: usize = 2;
-const MIN_GENERATION_FRAMES: usize = 2;
 const MAX_GENERATION_FRAMES: usize = 1_500;
-const MIMI_DECODE_CHUNK_FRAMES: usize = 12;
+const MIMI_DECODE_CHUNK_FRAMES: usize = 15;
 const INTER_CHUNK_SILENCE_SAMPLES: usize = 2_880;
+const SHORT_INPUT_WORD_THRESHOLD: usize = 5;
+const SHORT_INPUT_SPACE_PAD: &str = "        ";
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct StateManifestEntry {
+    input_name: String,
+    #[serde(default)]
+    output_name: String,
+    dtype: String,
+    shape: Vec<usize>,
+    fill: String,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 struct PocketBundleConfig {
@@ -53,6 +64,14 @@ struct PocketBundleConfig {
     max_token_per_chunk: Option<usize>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default)]
+    pad_with_spaces_for_short_inputs: bool,
+    #[serde(default)]
+    remove_semicolons: bool,
+    #[serde(default)]
+    flow_lm_state_manifest: Vec<StateManifestEntry>,
+    #[serde(default)]
+    mimi_state_manifest: Vec<StateManifestEntry>,
 }
 
 struct PocketLoaded {
@@ -295,7 +314,8 @@ fn run_synthesis_blocking(
         .ok_or_else(|| DomainError::Internal("pocket_tts sessions missing after load".into()))?;
 
     let voice_source = resolve_voice_source(model_dir, prepared_voice)?;
-    let flow_main_plan = inspect_flow_lm_main(&loaded.flow_lm_main)?;
+    let flow_main_plan =
+        inspect_flow_lm_main(&loaded.flow_lm_main, &loaded.bundle.flow_lm_state_manifest)?;
     let flow_net_plan = inspect_flow_lm_flow(&loaded.flow_lm_flow)?;
 
     let raw_speaker_prompt = compute_or_get_speaker_prompt(
@@ -314,9 +334,13 @@ fn run_synthesis_blocking(
     let text_chunks = chunk_text(text);
     let mut token_chunks = Vec::with_capacity(text_chunks.len());
     for chunk in &text_chunks {
+        let prepared = prepare_text_prompt(chunk, &loaded.bundle);
+        if prepared.is_empty() {
+            continue;
+        }
         token_chunks.extend(encode_chunk_bounded(
             &loaded.tokenizer,
-            chunk,
+            &prepared,
             max_tokens_per_chunk,
         ));
     }
@@ -347,6 +371,7 @@ fn run_synthesis_blocking(
             &mut loaded.mimi_decoder,
             &latents,
             flow_main_plan.latent_dim,
+            &loaded.bundle.mimi_state_manifest,
         )?;
 
         if chunk_idx > 0 && !pcm.is_empty() && !chunk_pcm.is_empty() {
@@ -649,6 +674,41 @@ fn prepend_bos_to_speaker_embeddings(
                 "failed to prepend bos_before_voice to speaker embeddings: {err}"
             ))
         })
+}
+
+fn prepare_text_prompt(chunk: &str, bundle: &PocketBundleConfig) -> String {
+    let mut text = chunk.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+        return text;
+    }
+
+    if bundle.remove_semicolons {
+        text = text.replace(';', ",");
+    }
+
+    let mut chars = text.chars();
+    if let Some(first) = chars.next()
+        && first.is_lowercase()
+    {
+        let mut capitalized = String::with_capacity(text.len() + 2);
+        for upper in first.to_uppercase() {
+            capitalized.push(upper);
+        }
+        capitalized.push_str(chars.as_str());
+        text = capitalized;
+    }
+
+    if text.chars().last().is_some_and(char::is_alphanumeric) {
+        text.push('.');
+    }
+
+    if bundle.pad_with_spaces_for_short_inputs
+        && text.split_whitespace().count() < SHORT_INPUT_WORD_THRESHOLD
+    {
+        text = format!("{SHORT_INPUT_SPACE_PAD}{text}");
+    }
+
+    text
 }
 
 fn encode_chunk_bounded(
@@ -1094,7 +1154,10 @@ struct FlowLmMainPlan {
     state_slots: Vec<StateSlot>,
 }
 
-fn inspect_flow_lm_main(session: &Session) -> Result<FlowLmMainPlan, DomainError> {
+fn inspect_flow_lm_main(
+    session: &Session,
+    manifest: &[StateManifestEntry],
+) -> Result<FlowLmMainPlan, DomainError> {
     let inputs = session.inputs();
     let outputs = session.outputs();
     if inputs.len() < 2 || outputs.len() < 2 {
@@ -1154,6 +1217,7 @@ fn inspect_flow_lm_main(session: &Session) -> Result<FlowLmMainPlan, DomainError
         outputs,
         &[sequence_outlet.name(), text_outlet.name()],
         &[&conditioning_output, &eos_output],
+        manifest,
     )?;
 
     Ok(FlowLmMainPlan {
@@ -1264,7 +1328,14 @@ fn build_state_slots(
     outputs: &[Outlet],
     primary_inputs: &[&str],
     primary_outputs: &[&str],
+    manifest: &[StateManifestEntry],
 ) -> Result<Vec<StateSlot>, DomainError> {
+    let manifest_outputs: HashMap<&str, &str> = manifest
+        .iter()
+        .filter(|entry| !entry.output_name.is_empty())
+        .map(|entry| (entry.input_name.as_str(), entry.output_name.as_str()))
+        .collect();
+
     let state_inputs: Vec<&str> = inputs
         .iter()
         .map(Outlet::name)
@@ -1279,12 +1350,14 @@ fn build_state_slots(
 
     let mut slots = Vec::with_capacity(state_inputs.len());
     for in_name in state_inputs {
-        let candidates = [
-            format!("out_{in_name}"),
-            format!("{in_name}_out"),
-            in_name.replacen("past_", "present_", 1),
-            in_name.to_string(),
-        ];
+        let mut candidates = Vec::with_capacity(5);
+        if let Some(&mapped_out) = manifest_outputs.get(in_name) {
+            candidates.push(mapped_out.to_string());
+        }
+        candidates.push(format!("out_{in_name}"));
+        candidates.push(format!("{in_name}_out"));
+        candidates.push(in_name.replacen("past_", "present_", 1));
+        candidates.push(in_name.to_string());
 
         let matched_idx = candidates
             .iter()
@@ -1313,23 +1386,141 @@ fn build_state_slots(
 fn allocate_initial_states(
     session: &Session,
     slots: &[StateSlot],
+    manifest: &[StateManifestEntry],
 ) -> Result<HashMap<String, DynValue>, DomainError> {
+    let manifest_by_name: HashMap<&str, &StateManifestEntry> = manifest
+        .iter()
+        .map(|entry| (entry.input_name.as_str(), entry))
+        .collect();
+
     let mut states = HashMap::with_capacity(slots.len());
     for slot in slots {
-        let outlet = session
-            .inputs()
-            .iter()
-            .find(|o| o.name() == slot.input_name)
-            .ok_or_else(|| {
-                DomainError::Internal(format!(
-                    "state input '{}' not found in ONNX session",
-                    slot.input_name
-                ))
-            })?;
-        let initial = zero_tensor_for_outlet(outlet)?;
+        let initial = if let Some(entry) = manifest_by_name.get(slot.input_name.as_str()) {
+            tensor_from_manifest_entry(entry)?
+        } else {
+            let outlet = session
+                .inputs()
+                .iter()
+                .find(|o| o.name() == slot.input_name)
+                .ok_or_else(|| {
+                    DomainError::Internal(format!(
+                        "state input '{}' not found in ONNX session",
+                        slot.input_name
+                    ))
+                })?;
+            zero_tensor_for_outlet(outlet)?
+        };
         states.insert(slot.input_name.clone(), initial);
     }
     Ok(states)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ManifestTensorData {
+    Float32(Vec<usize>, Vec<f32>),
+    Float64(Vec<usize>, Vec<f64>),
+    Bool(Vec<usize>, Vec<bool>),
+    Int64(Vec<usize>, Vec<i64>),
+    Int32(Vec<usize>, Vec<i32>),
+    Uint8(Vec<usize>, Vec<u8>),
+    Int8(Vec<usize>, Vec<i8>),
+}
+
+fn build_manifest_tensor_data(
+    entry: &StateManifestEntry,
+) -> Result<ManifestTensorData, DomainError> {
+    let shape = entry.shape.clone();
+    let num_elements = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| {
+            DomainError::Integrity(format!(
+                "state manifest shape overflow for '{}': {:?}",
+                entry.input_name, entry.shape
+            ))
+        })?;
+
+    let dtype = entry.dtype.trim().to_ascii_lowercase();
+    let fill = entry.fill.trim().to_ascii_lowercase();
+
+    match dtype.as_str() {
+        "float32" | "f32" | "float" => {
+            let val = match fill.as_str() {
+                "nan" => f32::NAN,
+                "ones" => 1.0_f32,
+                _ => 0.0_f32,
+            };
+            Ok(ManifestTensorData::Float32(shape, vec![val; num_elements]))
+        }
+        "float64" | "f64" | "double" => {
+            let val = match fill.as_str() {
+                "nan" => f64::NAN,
+                "ones" => 1.0_f64,
+                _ => 0.0_f64,
+            };
+            Ok(ManifestTensorData::Float64(shape, vec![val; num_elements]))
+        }
+        "bool" => Ok(ManifestTensorData::Bool(
+            shape,
+            vec![fill == "ones"; num_elements],
+        )),
+        "int64" | "i64" => Ok(ManifestTensorData::Int64(
+            shape,
+            vec![i64::from(fill == "ones"); num_elements],
+        )),
+        "int32" | "i32" => Ok(ManifestTensorData::Int32(
+            shape,
+            vec![i32::from(fill == "ones"); num_elements],
+        )),
+        "uint8" | "u8" => Ok(ManifestTensorData::Uint8(
+            shape,
+            vec![u8::from(fill == "ones"); num_elements],
+        )),
+        "int8" | "i8" => Ok(ManifestTensorData::Int8(
+            shape,
+            vec![i8::from(fill == "ones"); num_elements],
+        )),
+        other => Err(DomainError::RuntimeUnavailable(format!(
+            "unsupported state manifest dtype '{other}' for '{}'",
+            entry.input_name
+        ))),
+    }
+}
+
+fn tensor_from_manifest_entry(entry: &StateManifestEntry) -> Result<DynValue, DomainError> {
+    let data = build_manifest_tensor_data(entry)?;
+    let map_err = |err: ort::Error| {
+        DomainError::Internal(format!(
+            "init {} manifest state {}: {err}",
+            entry.dtype, entry.input_name
+        ))
+    };
+
+    let tensor: DynValue = match data {
+        ManifestTensorData::Float32(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Float64(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Bool(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Int64(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Int32(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Uint8(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+        ManifestTensorData::Int8(shape, vals) => Tensor::from_array((shape, vals))
+            .map_err(map_err)?
+            .into_dyn(),
+    };
+
+    Ok(tensor)
 }
 
 fn zero_tensor_for_outlet(outlet: &Outlet) -> Result<DynValue, DomainError> {
@@ -1422,7 +1613,11 @@ fn generate_latent_frames(
         .bundle
         .model_recommended_frames_after_eos
         .unwrap_or(DEFAULT_FRAMES_AFTER_EOS);
-    let mut states = allocate_initial_states(&loaded.flow_lm_main, &main_plan.state_slots)?;
+    let mut states = allocate_initial_states(
+        &loaded.flow_lm_main,
+        &main_plan.state_slots,
+        &loaded.bundle.flow_lm_state_manifest,
+    )?;
 
     let empty_seq = Array3::<f32>::zeros((1, 0, main_plan.latent_dim));
     let empty_text = Array3::<f32>::zeros((1, 0, main_plan.embed_dim));
@@ -1451,7 +1646,7 @@ fn generate_latent_frames(
     }
 
     let text_tokens = text_embeddings.shape()[1];
-    let min_frames = MIN_GENERATION_FRAMES
+    let min_frames = 1usize
         .saturating_add(frames_after_eos)
         .min(MAX_GENERATION_FRAMES);
     let max_frames = (text_tokens.saturating_mul(8) + 48).clamp(min_frames, MAX_GENERATION_FRAMES);
@@ -1470,16 +1665,13 @@ fn generate_latent_frames(
             &empty_text,
         )?;
 
-        if eos_step.is_none()
-            && step >= MIN_GENERATION_FRAMES
-            && eos_logit.is_finite()
-            && eos_logit > EOS_LOGIT_THRESHOLD
-        {
+        if eos_step.is_none() && eos_logit.is_finite() && eos_logit > EOS_LOGIT_THRESHOLD {
             eos_step = Some(step);
         }
 
         if let Some(detected_at) = eos_step
             && step >= detected_at.saturating_add(frames_after_eos)
+            && !generated_latents.is_empty()
         {
             break;
         }
@@ -1701,6 +1893,7 @@ struct MimiDecoderPlan {
 fn inspect_mimi_decoder(
     session: &Session,
     latent_dim: usize,
+    manifest: &[StateManifestEntry],
 ) -> Result<MimiDecoderPlan, DomainError> {
     let inputs = session.inputs();
     let outputs = session.outputs();
@@ -1732,6 +1925,7 @@ fn inspect_mimi_decoder(
         outputs,
         &[latent_outlet.name()],
         &[audio_outlet.name()],
+        manifest,
     )?;
 
     Ok(MimiDecoderPlan {
@@ -1779,9 +1973,10 @@ fn run_mimi_decoder(
     session: &mut Session,
     latents: &[Vec<f32>],
     latent_dim: usize,
+    mimi_state_manifest: &[StateManifestEntry],
 ) -> Result<Vec<f32>, DomainError> {
-    let plan = inspect_mimi_decoder(session, latent_dim)?;
-    let mut states = allocate_initial_states(session, &plan.state_slots)?;
+    let plan = inspect_mimi_decoder(session, latent_dim, mimi_state_manifest)?;
+    let mut states = allocate_initial_states(session, &plan.state_slots, mimi_state_manifest)?;
 
     let chunk_frames = if let Some(fixed) = plan.fixed_chunk_frames {
         fixed.max(1)
@@ -2155,6 +2350,26 @@ mod tests {
             "bos_before_voice_file": "bos_before_voice.npy",
             "model_recommended_frames_after_eos": 3,
             "max_token_per_chunk": 50,
+            "pad_with_spaces_for_short_inputs": true,
+            "remove_semicolons": true,
+            "flow_lm_state_manifest": [
+                {
+                    "input_name": "state_0",
+                    "output_name": "out_state_0",
+                    "dtype": "float32",
+                    "shape": [2, 1, 1000, 16, 64],
+                    "fill": "nan"
+                }
+            ],
+            "mimi_state_manifest": [
+                {
+                    "input_name": "state_0",
+                    "output_name": "out_state_0",
+                    "dtype": "bool",
+                    "shape": [1],
+                    "fill": "ones"
+                }
+            ],
             "extra_ignored_field": "ok"
         }"#;
         std::fs::write(tmp.path().join("bundle.json"), bundle_json).unwrap();
@@ -2171,6 +2386,13 @@ mod tests {
         );
         assert_eq!(bundle.model_recommended_frames_after_eos, Some(3));
         assert_eq!(bundle.max_token_per_chunk, Some(50));
+        assert!(bundle.pad_with_spaces_for_short_inputs);
+        assert!(bundle.remove_semicolons);
+        assert_eq!(bundle.flow_lm_state_manifest.len(), 1);
+        assert_eq!(bundle.flow_lm_state_manifest[0].fill, "nan");
+        assert_eq!(bundle.mimi_state_manifest.len(), 1);
+        assert_eq!(bundle.mimi_state_manifest[0].dtype, "bool");
+        assert_eq!(bundle.mimi_state_manifest[0].fill, "ones");
 
         let bos = load_bos_before_voice(tmp.path(), &bundle)
             .unwrap()
@@ -2285,5 +2507,147 @@ mod tests {
             resolve_voice_source(tmp.path(), missing),
             Err(DomainError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn tensor_from_manifest_entry_initializes_manifest_dtypes_and_fills() {
+        let nan_entry = StateManifestEntry {
+            input_name: "state_0".into(),
+            output_name: "out_state_0".into(),
+            dtype: "float32".into(),
+            shape: vec![2, 1, 4],
+            fill: "nan".into(),
+        };
+        match build_manifest_tensor_data(&nan_entry).unwrap() {
+            ManifestTensorData::Float32(shape, data) => {
+                assert_eq!(shape, vec![2, 1, 4]);
+                assert_eq!(data.len(), 8);
+                assert!(data.iter().all(|v| v.is_nan()));
+            }
+            other => panic!("expected Float32 NaN tensor, got {other:?}"),
+        }
+
+        let bool_ones_entry = StateManifestEntry {
+            input_name: "state_0".into(),
+            output_name: "out_state_0".into(),
+            dtype: "bool".into(),
+            shape: vec![1],
+            fill: "ones".into(),
+        };
+        assert_eq!(
+            build_manifest_tensor_data(&bool_ones_entry).unwrap(),
+            ManifestTensorData::Bool(vec![1], vec![true])
+        );
+
+        let empty_entry = StateManifestEntry {
+            input_name: "state_1".into(),
+            output_name: "out_state_1".into(),
+            dtype: "float32".into(),
+            shape: vec![0],
+            fill: "empty".into(),
+        };
+        assert_eq!(
+            build_manifest_tensor_data(&empty_entry).unwrap(),
+            ManifestTensorData::Float32(vec![0], Vec::new())
+        );
+
+        let empty_3d_entry = StateManifestEntry {
+            input_name: "state_8".into(),
+            output_name: "out_state_8".into(),
+            dtype: "float32".into(),
+            shape: vec![1, 128, 0],
+            fill: "empty".into(),
+        };
+        assert_eq!(
+            build_manifest_tensor_data(&empty_3d_entry).unwrap(),
+            ManifestTensorData::Float32(vec![1, 128, 0], Vec::new())
+        );
+
+        let i64_zeros_entry = StateManifestEntry {
+            input_name: "state_2".into(),
+            output_name: "out_state_2".into(),
+            dtype: "int64".into(),
+            shape: vec![1],
+            fill: "zeros".into(),
+        };
+        assert_eq!(
+            build_manifest_tensor_data(&i64_zeros_entry).unwrap(),
+            ManifestTensorData::Int64(vec![1], vec![0_i64])
+        );
+
+        // When ONNX Runtime dynamic library is present, also verify end-to-end ORT DynValue creation.
+        if OrtRuntime::new(1, None).environment().is_ok() {
+            let nan_tensor = tensor_from_manifest_entry(&nan_entry).unwrap();
+            let (nan_shape, nan_data) = nan_tensor.try_extract_tensor::<f32>().unwrap();
+            assert_eq!(&**nan_shape, &[2, 1, 4]);
+            assert_eq!(nan_data.len(), 8);
+            assert!(nan_data.iter().all(|v| v.is_nan()));
+
+            let bool_tensor = tensor_from_manifest_entry(&bool_ones_entry).unwrap();
+            let (bool_shape, bool_data) = bool_tensor.try_extract_tensor::<bool>().unwrap();
+            assert_eq!(&**bool_shape, &[1]);
+            assert_eq!(bool_data, &[true]);
+
+            let empty_tensor = tensor_from_manifest_entry(&empty_entry).unwrap();
+            let (empty_shape, empty_data) = empty_tensor.try_extract_tensor::<f32>().unwrap();
+            assert_eq!(&**empty_shape, &[0]);
+            assert_eq!(empty_data, &[0.0_f32; 0]);
+
+            let empty_3d_tensor = tensor_from_manifest_entry(&empty_3d_entry).unwrap();
+            let (empty_3d_shape, empty_3d_data) =
+                empty_3d_tensor.try_extract_tensor::<f32>().unwrap();
+            assert_eq!(&**empty_3d_shape, &[1, 128, 0]);
+            assert_eq!(empty_3d_data, &[0.0_f32; 0]);
+
+            let i64_tensor = tensor_from_manifest_entry(&i64_zeros_entry).unwrap();
+            let (i64_shape, i64_data) = i64_tensor.try_extract_tensor::<i64>().unwrap();
+            assert_eq!(&**i64_shape, &[1]);
+            assert_eq!(i64_data, &[0_i64]);
+        }
+    }
+
+    #[test]
+    fn prepare_text_prompt_normalizes_case_punctuation_and_bundle_flags() {
+        let default_bundle = PocketBundleConfig::default();
+
+        assert_eq!(
+            prepare_text_prompt("  olá   mundo  ", &default_bundle),
+            "Olá mundo."
+        );
+        assert_eq!(
+            prepare_text_prompt("hello world!", &default_bundle),
+            "Hello world!"
+        );
+        assert_eq!(
+            prepare_text_prompt("Already capitalized", &default_bundle),
+            "Already capitalized."
+        );
+        assert_eq!(prepare_text_prompt("   \t\n  ", &default_bundle), "");
+        assert_eq!(
+            prepare_text_prompt("primeira parte; segunda parte", &default_bundle),
+            "Primeira parte; segunda parte."
+        );
+
+        let semicolon_bundle = PocketBundleConfig {
+            remove_semicolons: true,
+            ..PocketBundleConfig::default()
+        };
+        assert_eq!(
+            prepare_text_prompt("primeira parte; segunda parte", &semicolon_bundle),
+            "Primeira parte, segunda parte."
+        );
+
+        let padded_bundle = PocketBundleConfig {
+            pad_with_spaces_for_short_inputs: true,
+            ..PocketBundleConfig::default()
+        };
+        assert_eq!(
+            prepare_text_prompt("oi tudo bem", &padded_bundle),
+            "        Oi tudo bem."
+        );
+        assert_eq!(
+            prepare_text_prompt("uma frase longa com cinco palavras", &padded_bundle),
+            "Uma frase longa com cinco palavras."
+        );
     }
 }

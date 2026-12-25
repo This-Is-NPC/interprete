@@ -370,7 +370,7 @@
           <span class="hint">Clonar voz (Pocket TTS): envie um áudio WAV curto (3 a 15 s) para imitar a voz. Nada é salvo em disco.</span>
           <div class="actions">
             <input id="refFile" type="file" accept="audio/wav,.wav" style="flex:1 1 220px;" />
-            <button id="clearRefBtn" class="small hidden" type="button">Usar voz padrão</button>
+            <button id="clearRefBtn" class="small hidden" type="button">Usar voz selecionada</button>
           </div>
           <span id="refInfo" class="hint hidden"></span>
         </div>
@@ -440,7 +440,14 @@
       F3: 'F3 (Feminina 3)',
       F4: 'F4 (Feminina 4)',
       F5: 'F5 (Feminina 5)',
-      default_pt: 'default_pt (Voz padrão)',
+      default_pt: 'Padrão PT-BR',
+      alba: 'Alba (Feminina calorosa)',
+      announcer: 'Locutora (Feminina nítida)',
+      clara: 'Clara (Feminina suave)',
+      bruno: 'Bruno (Masculina grave)',
+      rafael: 'Rafael (Masculina firme)',
+      diego: 'Diego (Masculina expressiva)',
+      luiza: 'Luiza (Feminina expressiva)',
       faber: 'faber (Masculina)',
       cadu: 'cadu (Masculina)',
       pm_alex: 'pm_alex (Masculina · PT-BR)',
@@ -452,7 +459,7 @@
 
     const FALLBACK_VOICES = [
       ...['M1', 'M2', 'M3', 'M4', 'M5', 'F1', 'F2', 'F3', 'F4', 'F5'].map(id => ({ id, engine: 'supertonic', language: 'pt-BR' })),
-      { id: 'default_pt', engine: 'pocket_tts', language: 'pt-BR' },
+      ...['default_pt', 'alba', 'announcer', 'clara', 'bruno', 'rafael', 'diego', 'luiza'].map(id => ({ id, engine: 'pocket_tts', language: 'pt-BR' })),
       { id: 'faber', engine: 'piper', language: 'pt-BR' },
       { id: 'cadu', engine: 'piper', language: 'pt-BR' },
       { id: 'pm_alex', engine: 'kokoro', language: 'pt-BR' },

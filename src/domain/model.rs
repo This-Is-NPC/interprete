@@ -220,6 +220,41 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
                     url: "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/reference_sample.wav".into(),
                     sha256: "88fbb0d31ec26674e97e531a71758cabe4e0e4e5b5a18dafa783021a7f5c9366".into(),
                 },
+                ModelArtifact {
+                    filename: "voices/alba.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/alba-mackenna/casual.wav".into(),
+                    sha256: "46264e83cb99115c3d210260e029117566d9c64f20266d10daa78107759ede3e".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/announcer.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/alba-mackenna/announcer.wav".into(),
+                    sha256: "e8b55193435db043833dda62fb759ee2779ace195811340ee8d28c7c4a4ccc24".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/clara.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p225_023_enhanced.wav".into(),
+                    sha256: "10d947a5f12cc0f3b009a91d8b22c2f9e4ecd3c42d9f63ecfbe5b8facb74004c".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/bruno.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p226_023_enhanced.wav".into(),
+                    sha256: "24d12e5ffae86407fd8190448bb630c2ce60dc955ad6254dd7262d4aaf1b1f72".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/rafael.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p227_023_enhanced.wav".into(),
+                    sha256: "d1731d079f91210b30600554b38b2a8d122ab3692362ea750d71a6333157c500".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/diego.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex01-ex02_default_001_channel1_168s.wav".into(),
+                    sha256: "7e196b0f345e11f4d54fbcf4376b3f1f845837f5122f7dd2e1c040410ec3c3c8".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/luiza.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/expresso/ex01-ex02_default_001_channel2_198s.wav".into(),
+                    sha256: "c6e3c024bfa1975d4a6cc86907e589ccfac2de661ce54711bace7f79455e0b93".into(),
+                },
             ],
         },
         ModelManifest {

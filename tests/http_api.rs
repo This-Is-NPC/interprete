@@ -149,6 +149,16 @@ async fn voices_endpoint_is_read_only_base_voice_catalog() {
     assert!(
         voices
             .iter()
+            .any(|v| v["id"] == "alba" && v["engine"] == "pocket_tts")
+    );
+    assert!(
+        voices
+            .iter()
+            .any(|v| v["id"] == "bruno" && v["engine"] == "pocket_tts")
+    );
+    assert!(
+        voices
+            .iter()
             .any(|v| v["id"] == "faber" && v["engine"] == "piper")
     );
     assert!(
@@ -160,7 +170,19 @@ async fn voices_endpoint_is_read_only_base_voice_catalog() {
     // Filter by each TTS engine (supertonic, pocket_tts, piper, kokoro)
     for (engine, expected_ids) in [
         ("supertonic", &["M1", "F1"][..]),
-        ("pocket_tts", &["default_pt"][..]),
+        (
+            "pocket_tts",
+            &[
+                "default_pt",
+                "alba",
+                "announcer",
+                "clara",
+                "bruno",
+                "rafael",
+                "diego",
+                "luiza",
+            ][..],
+        ),
         ("piper", &["faber", "cadu"][..]),
         ("kokoro", &["pm_alex"][..]),
     ] {

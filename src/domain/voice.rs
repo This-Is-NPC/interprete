@@ -378,8 +378,10 @@ pub fn infer_engine_from_voice_id(id: &str) -> TtsEngineKind {
             TtsEngineKind::Supertonic
         }
         "faber" | "cadu" => TtsEngineKind::Piper,
-        "default_pt" | "alba" | "azelma" | "cosette" | "eponine" | "fantine" | "javert"
-        | "jean" | "marius" => TtsEngineKind::PocketTts,
+        "default_pt" | "alba" | "announcer" | "clara" | "bruno" | "rafael" | "diego" | "luiza"
+        | "azelma" | "cosette" | "eponine" | "fantine" | "javert" | "jean" | "marius" => {
+            TtsEngineKind::PocketTts
+        }
         _ => TtsEngineKind::Kokoro,
     }
 }
@@ -394,12 +396,23 @@ pub fn builtin_base_voices() -> Vec<BaseVoiceInfo> {
             language: "pt-BR".into(),
         });
     }
-    voices.extend([
-        BaseVoiceInfo {
-            id: "default_pt".into(),
+    for id in [
+        "default_pt",
+        "alba",
+        "announcer",
+        "clara",
+        "bruno",
+        "rafael",
+        "diego",
+        "luiza",
+    ] {
+        voices.push(BaseVoiceInfo {
+            id: id.into(),
             engine: TtsEngineKind::PocketTts,
             language: "pt-BR".into(),
-        },
+        });
+    }
+    voices.extend([
         BaseVoiceInfo {
             id: "faber".into(),
             engine: TtsEngineKind::Piper,
