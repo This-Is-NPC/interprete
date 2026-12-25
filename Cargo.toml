@@ -5,6 +5,10 @@ edition = "2024"
 description = "Standalone, CPU-first, real-time STT, TTS, and stateless voice synthesis daemon"
 license = "MIT"
 publish = false
+repository = "https://github.com/This-Is-NPC/interprete"
+readme = "README.md"
+keywords = ["tts", "stt", "vad", "onnx", "realtime"]
+categories = ["multimedia::audio", "command-line-utilities"]
 
 [dependencies]
 async-trait = "0.1.89"

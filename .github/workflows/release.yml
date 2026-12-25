@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0); defaults to v<Cargo.toml version> when omitted"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  RUST_BACKTRACE: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish release (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="$(python3 -c 'import tomllib; print("v" + tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libopus-dev \
+            pkg-config \
+            cmake \
+            build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny 0.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.22.1"
+          ARCHIVE="cargo-deny-${VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "${HOME}/.cargo/bin"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${VERSION}/${ARCHIVE}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${HOME}/.cargo/bin" "${ARCHIVE}/cargo-deny"
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.cargo/bin/cargo-deny" --version
+
+      - name: Run repository checks
+        shell: bash
+        env:
+          INTERPRETE_REQUIRE_CARGO_DENY: "1"
+          USECASES_STRICT_CLEAN: "1"
+        run: ./scripts/check
+
+      - name: Build release binary
+        shell: bash
+        run: ./scripts/build
+
+      - name: Package release archive and checksums
+        shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE_NAME="interprete-${TAG}-linux-x86_64"
+          STAGE="dist/${ARCHIVE_NAME}"
+          rm -rf dist
+          mkdir -p "${STAGE}"
+          cp target/release/interprete README.md LICENSE "${STAGE}/"
+          chmod +x "${STAGE}/interprete"
+          tar -C dist -czf "dist/${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+          (cd dist && sha256sum "${ARCHIVE_NAME}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TARBALL="dist/interprete-${TAG}-linux-x86_64.tar.gz"
+          CHECKSUMS="dist/SHA256SUMS"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${TARBALL}" "${CHECKSUMS}" --clobber
+          else
+            gh release create "${TAG}" "${TARBALL}" "${CHECKSUMS}" \
+              --target "${GITHUB_SHA}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi

@@ -13,7 +13,7 @@ Dependency rule: dependencies point strictly inward toward `Domain`. `Driving Ad
 1. **Driving Adapter** — Inbound transport and user interfaces (HTTP/Axum handlers, WebSocket protocol handler, CLI definitions). Translates transport payloads into application commands, enforces HTTP security/body-limit/signal-shutdown boundaries, and maps domain/application errors to HTTP/WS/CLI responses.
 2. **Application** — Use-case orchestration, concurrency/lifecycle coordination (`EngineLease`, semaphores), and port trait definitions (`SttEngine`, `TtsEngine`, `VadEngine`, `VadStream`, `ModelRepository`, `AudioCodec`, `OpusStreamDecoder`, `OpusStreamEncoder`, `SystemDiagnostics`).
 3. **Domain** — Pure business rules, schemas, invariants, DSP/audio math (`VoiceSpec`/`VoiceInput` validation, SLERP/linear vector blending, sentence chunker, silence-margin padding, WSOLA time scaling, radio DSP filter, format/validation rules, protocol types). Zero I/O or network dependencies.
-4. **Driven Adapter** — Outbound infrastructure implementations: HTTPS/SHA-256 model cache, `ort` ONNX Runtime loader and `LocalSystemDiagnostics`, ONNX engines (Silero VAD, Supertonic 2, Pocket TTS Português INT8, Piper pt-BR, Kokoro-82M, Parakeet TDT), shared `.npy`/TTS helpers, and stateful `libopus` streaming/Ogg codec.
+4. **Driven Adapter** — Outbound infrastructure implementations: HTTPS/SHA-256 model cache, `ort` ONNX Runtime loader and `LocalSystemDiagnostics`, ONNX engines (Silero VAD, Supertonic 2, Pocket TTS Português INT8, Piper pt-BR, Kokoro-82M, Parakeet TDT, Whisper Small INT8), shared `.npy`/TTS helpers, and stateful `libopus` streaming/Ogg codec.
 5. **Composition** — Startup configuration loading (`config.toml` + env + CLI), dependency injection (`AppContainer`), server target validation, shutdown `CancellationToken` ownership, startup preload validation, and idle eviction background loop.
 
 ## Module-to-Role Map
@@ -21,7 +21,7 @@ Dependency rule: dependencies point strictly inward toward `Domain`. `Driving Ad
 | Module | Role | Responsibility |
 | --- | --- | --- |
 | `src/adapters/driving/http/` | Driving Adapter | Axum routes (`GET /` offline playground with `CSP`/`X-Frame-Options`/`nosniff`, `/health`, `/v1/capabilities`, `/v1/models`, `POST /v1/models/{id}/pull`, read-only `/v1/voices`, `/v1/audio/*`, `WS /v1/realtime`), Bearer auth + loopback `Host`/`Origin` middleware (`auth.rs`), per-route body limits, structured JSON errors (`error.rs`), Unix (`0o700` dir / `0o600` socket) & TCP servers with `SIGINT`/`SIGTERM` graceful shutdown (`mod.rs`) |
-| `src/adapters/driving/cli.rs` | Driving Adapter | `clap` CLI definitions (`serve`, `models`, `voices`, `speak`, `doctor`) |
+| `src/adapters/driving/cli.rs` | Driving Adapter | `clap` CLI definitions (`serve`, `models`, `voices`, `speak`, `doctor`, `bench`) |
 | `src/application/ports.rs` | Application | Port traits (`SttEngine`, `TtsEngine`, `VadEngine`, `VadStream`, `ModelRepository`, `AudioCodec`, `OpusStreamDecoder`, `OpusStreamEncoder`, `SystemDiagnostics`) |
 | `src/application/audio_service.rs` | Application | Batch transcription, stateless speech synthesis (`ensure_silence_margins`), sentence PCM synthesis, read-only base voice listing, STT/TTS concurrency semaphores |
 | `src/application/model_service.rs` | Application | Model catalog, per-model async-locked SHA-256 pull/remove, startup preload validation, base voice aggregation, `EngineLease` active-use tracking, lazy load & idle eviction |
@@ -45,7 +45,9 @@ Dependency rule: dependencies point strictly inward toward `Domain`. `Driving Ad
 | `src/adapters/driven/tts_pocket/` | Driven Adapter | Pocket TTS Português INT8 ONNX `TtsEngine` and submodules (10 built-in `pt-BR` voices + inline `reference_audio_b64` zero-shot conditioning) |
 | `src/adapters/driven/tts_piper.rs` | Driven Adapter | Piper pt-BR ONNX `TtsEngine` (`faber` and `cadu` medium voices, per-voice session mutex) |
 | `src/adapters/driven/parakeet_mel.rs` | Driven Adapter | Pure-Rust NeMo 128-bin log-mel extractor, `vocab.txt` loader, and TDT detokenizer |
-| `src/adapters/driven/stt_parakeet.rs` | Driven Adapter | Parakeet TDT 0.6B v3 INT8 `SttEngine` |
+| `src/adapters/driven/stt_parakeet.rs` | Driven Adapter | Parakeet TDT 0.6B v3 INT8 `SttEngine` (`ParakeetSttEngine`) |
+| `src/adapters/driven/stt_whisper.rs` | Driven Adapter | Whisper Small INT8 ONNX `SttEngine` (`WhisperSttEngine`, `whisper-small-int8`) |
+| `scripts/bench` | Driving Adapter | `mise run bench` entrypoint running `interprete bench` CPU latency and RTF verification across installed ONNX engines |
 | `src/composition/config.rs` | Composition | Config loading, XDG/fallback path resolution, strict env/token validation, non-loopback auth guard |
 | `src/composition/app.rs` | Composition | `AppContainer` dependency wiring, shared shutdown `CancellationToken`, WebSocket semaphore, and idle eviction loop |
 | `src/main.rs` | Composition / Driving Adapter | Binary entry point, CLI subcommand dispatch, `AppContainer` setup, startup preload, server launch, and shutdown coordination |

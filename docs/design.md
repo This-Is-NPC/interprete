@@ -23,7 +23,7 @@ Intérprete is a single-binary Rust daemon providing CPU-first Speech-to-Text (S
 
 ### 2.3 Inference & Resource Lifecycle
 - **ONNX Runtime (`ort`):** Dynamically loads `libonnxruntime.so` (`load-dynamic`) with configured CPU intra-op threads (`intra_threads`, capped at `4` for Pocket TTS), single inter-op thread, and Level-3 graph optimization, with telemetry disabled.
-- **Engines behind traits:** `SttEngine` (Parakeet TDT 0.6B v3 INT8), `TtsEngine` (Supertonic 2 ONNX as default `pt-BR` engine, Pocket TTS Português INT8 ONNX, Piper pt-BR ONNX, and Kokoro-82M ONNX), and `VadEngine` / `VadStream` (Silero VAD v5 ONNX).
+- **Engines behind traits:** `SttEngine` (Parakeet TDT 0.6B v3 INT8 and Whisper Small INT8 ONNX), `TtsEngine` (Supertonic 2 ONNX as default `pt-BR` engine, Pocket TTS Português INT8 ONNX, Piper pt-BR ONNX, and Kokoro-82M ONNX), and `VadEngine` / `VadStream` (Silero VAD v5 ONNX).
 - **Lifecycle controls:** On-demand HTTPS SHA-256 verified downloads via CLI (`interprete models pull`) or HTTP (`POST /v1/models/{id}/pull`, used by the `GET /` web playground) using unique `.part` temp files and atomic renames; startup validation of `runtime.preload`; lazy session loading on first request; `EngineLease` active-use guards preventing eviction or removal of in-use models; background idle eviction every `30 s` after `idle_unload_secs`; and Tokio semaphores enforcing `max_stt_concurrency`, `max_tts_concurrency`, and `16` concurrent WebSocket sessions with explicit `CAPACITY_EXHAUSTED` responses.
 
 ### 2.4 Real-Time Full-Duplex Protocol (`WS /v1/realtime`)
@@ -40,3 +40,16 @@ Intérprete is a single-binary Rust daemon providing CPU-first Speech-to-Text (S
 - Model downloads require HTTPS, enforce download size caps, and verify pinned SHA-256 checksums before atomic installation.
 - Audio buffers and inline voice specifications live strictly in memory; zero audio or voice preset files are written to disk.
 - Structured `tracing` JSON logs omit transcript text at `info` level, and `500 INTERNAL_ERROR` HTTP responses redact internal server details.
+
+## 4. Measured CPU Performance
+
+Observed with `interprete bench --iterations 2` (`mise run bench`, release build, `x86_64`, 12 CPU threads, probe phrase `"Olá! Teste de latência em português brasileiro."`):
+
+| Engine | Model | Cold ms | Warm Median ms | Warm p95 ms | Audio ms | RTF |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `supertonic` | `supertonic-2-onnx` | 714.21 | 374.83 | 411.14 | 4290.9 | 0.087 |
+| `pocket_tts` | `pocket-tts-onnx` | 1888.11 | 1156.30 | 1221.46 | 2920.0 | 0.396 |
+| `piper` | `piper-pt-br-faber` | 485.08 | 91.93 | 97.55 | 3454.0 | 0.027 |
+| `kokoro` | `kokoro-82m-onnx` | 1158.17 | 654.50 | 733.62 | 3350.0 | 0.195 |
+| `whisper` | `whisper-small-int8` | 2147.09 | 1116.24 | 1156.73 | 4290.9 | 0.260 |
+| `silero_vad` | `silero-vad` | 51.11 | 0.08 | 0.11 | 32.0 | 0.002 |

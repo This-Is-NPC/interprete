@@ -26,6 +26,7 @@ mise run hooks:install
 | `mise run coverage` | `scripts/coverage` | Measure per-file test coverage via `cargo llvm-cov --locked --summary-only` |
 | `mise run clean` | `scripts/clean` | Prune incremental, doc, and coverage caches to reclaim disk space (`--all` for full `cargo clean`) |
 | `mise run build` | `scripts/build` | Build the release binary (`cargo build --release --locked`) |
+| `mise run bench` | `scripts/bench` | Run live CPU latency and RTF benchmarks across installed ONNX engines (`interprete bench`) |
 | `mise run hooks:install` | `scripts/install-hooks` | Point git hooks to `.githooks` |
 
 ## Documentation & Commit Rules

@@ -12,9 +12,18 @@ Intérprete runs locally or self-hosted as a single binary daemon over a Unix do
   - **Piper pt-BR** (`piper-pt-br-faber`, 22.05 kHz, lightweight `faber` and `cadu` medium voices)
   - **Kokoro-82M** (`kokoro-82m-onnx`, 24 kHz, multilingual voices including `pm_alex`, `pf_dora`, `pm_santa`, `am_michael`, `af_heart`)
   - Consumers store voice presets and send either an OpenAI-compatible base voice name (`"M1"`, `"default_pt"`, `"faber"`, `"pm_alex"`) or an inline `VoiceSpec` with SLERP/linear style blending (Supertonic 2 and Kokoro-82M), prosody (`speed`, `gain_db`), and radio DSP filters (`codec_subtle`, `codec_tactical`). `GET /v1/voices` exposes a read-only catalog of built-in base voices.
+- **Multi-Engine Speech-to-Text (STT):**
+  - **Parakeet TDT 0.6B v3 INT8** (`parakeet-tdt-0.6b-v3-int8`, default STT engine, multilingual `pt-BR`/`en-US`/`es`/`fr`)
+  - **Whisper Small INT8** (`whisper-small-int8`, multilingual ONNX encoder-decoder STT)
 - **OpenAI-Compatible Audio API:** `POST /v1/audio/transcriptions` (`wav`, `pcm`, `opus`) and `POST /v1/audio/speech` (synthesizes and returns complete `wav`, `pcm`, or `opus` audio with adaptive `250 ms` leading / `120 ms` trailing silence margins).
 - **Real-Time Full-Duplex WebSocket (`WS /v1/realtime`):** Multiplexed JSON control events and binary **PCM16** or **Opus** frames with per-session Silero VAD endpointing, incremental low-latency TTS sentence streaming, and `< 50 ms` barge-in cancellation (`tts.cancel`).
 - **CPU-First ONNX Runtime:** Lazy model loading, HTTPS SHA-256 verified downloads via CLI or `POST /v1/models/{id}/pull`, lease-aware idle eviction, and bounded STT/TTS/WebSocket concurrency.
+
+## Installation
+
+- **Prebuilt release binaries (`v0.1.0`):** Download the Linux `x86_64` archive from [GitHub Releases](https://github.com/This-Is-NPC/interprete/releases), extract `interprete`, and place it on your `PATH`.
+- **Build from source (`x86_64` or `aarch64`):** Install `libopus`, `cmake`, and `mise`, then run `mise install && mise run build` (outputs `target/release/interprete`).
+- Ensure `libonnxruntime.so` is installed in a standard system path, `~/.cache/uv/archive-v0`, or pointed to by `ORT_DYLIB_PATH`. See the [Install & Web Playground guide](docs/how-to-install-and-playground.md) for full steps.
 
 ## Quick Start
 
@@ -56,6 +65,9 @@ interprete serve --listen 127.0.0.1:7740
 ## Documentation
 
 - [Documentation Map](docs/README.md)
+- [How-To: Install & Web Playground](docs/how-to-install-and-playground.md)
+- [How-To: HTTP Audio & Real-Time WebSocket API](docs/how-to-http-and-realtime-api.md)
+- [How-To: Self-Hosting, Systemd, and Benchmarks](docs/how-to-self-host.md)
 - [Configuration Reference](docs/configuration.md)
 - [System Design](docs/design.md)
 - [Architecture](docs/internal/architecture.md)

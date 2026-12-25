@@ -15,7 +15,7 @@ Intérprete loads configuration in order of precedence: CLI flags > environment 
 | Key | Env Variable | Default | Description |
 | --- | --- | --- | --- |
 | `storage.data_dir` | `INTERPRETE_DATA_DIR` | `$XDG_DATA_HOME/interprete` -> `$HOME/.local/share/interprete` -> `.interprete-data` | Root directory for downloaded ONNX models (`models/`). Only absolute `XDG_DATA_HOME` / `HOME` values are used before falling back to `.interprete-data`. |
-| `runtime.ort_dylib_path` | `ORT_DYLIB_PATH` | *(auto-discovered)* | Explicit path to `libonnxruntime.so`. Auto-discovery checks `ORT_DYLIB_PATH`, standard/multiarch paths (`/usr/lib/libonnxruntime.so`, `/usr/lib/x86_64-linux-gnu/libonnxruntime.so`, `/usr/lib/aarch64-linux-gnu/libonnxruntime.so`, `/usr/local/lib/libonnxruntime.so`, `/usr/lib64/libonnxruntime.so`, `/opt/homebrew/lib/libonnxruntime.dylib`, `/usr/local/lib/libonnxruntime.dylib`), and a bounded scan of `~/.cache/uv/archive-v0` (up to 256 dirs, depth 5, newest version first). |
+| `runtime.ort_dylib_path` | `ORT_DYLIB_PATH` | *(auto-discovered)* | Explicit path to `libonnxruntime.so`. Auto-discovery checks `ORT_DYLIB_PATH`, standard/multiarch paths (`/usr/lib/libonnxruntime.so`, `/usr/lib/x86_64-linux-gnu/libonnxruntime.so`, `/usr/lib/aarch64-linux-gnu/libonnxruntime.so`, `/usr/local/lib/libonnxruntime.so`, `/usr/lib64/libonnxruntime.so`, `/opt/homebrew/lib/libonnxruntime.dylib`, `/usr/local/lib/libonnxruntime.dylib`), a direct `<hash>/onnxruntime/capi/` scan of `~/.cache/uv/archive-v0`, and a bounded recursive fallback scan of `~/.cache/uv/archive-v0` (up to 256 dirs, depth 5, newest version first). |
 | `runtime.intra_threads` | *(TOML only)* | CPU cores / 2 (min 1) | ONNX Runtime intra-op CPU threads per session (capped at `4` for Pocket TTS). |
 | `runtime.idle_unload_secs` | `INTERPRETE_IDLE_UNLOAD_SECS` | `300` | Seconds of inactivity before evicting loaded STT/TTS/VAD models from RAM (`0` disables idle eviction). Non-integer values in `INTERPRETE_IDLE_UNLOAD_SECS` fail startup with `VALIDATION_ERROR`. |
 | `runtime.preload` | *(TOML only)* | `[]` | Model IDs validated at daemon startup (`ModelService::preload_installed`) when already installed and registered; unknown or uninstalled IDs are logged and skipped. |
@@ -26,7 +26,7 @@ Intérprete loads configuration in order of precedence: CLI flags > environment 
 
 | Key | Env Variable | Default | Description |
 | --- | --- | --- | --- |
-| `defaults.stt_model` | *(TOML only)* | `parakeet-tdt-0.6b-v3-int8` | Default STT model ID. |
+| `defaults.stt_model` | *(TOML only)* | `parakeet-tdt-0.6b-v3-int8` | Default STT model ID (supports `parakeet-tdt-0.6b-v3-int8` and `whisper-small-int8`). |
 | `defaults.tts_voice` | *(TOML only)* | `M1` | Default base voice ID (Supertonic 2 `pt-BR`) for `WS /v1/realtime` sessions and `interprete speak` when `--voice` is omitted. |
 | `defaults.vad_model` | *(TOML only)* | `silero-vad` | Default VAD model ID. |
 
@@ -58,6 +58,8 @@ interprete models remove <model-id>
 interprete voices list [--language LANG] [--json]
 interprete speak --text "<text>" [--voice ID] [--format wav|pcm|opus] --output <PATH|->
 interprete doctor [--json]
+interprete bench [--iterations N] [--json]
 ```
 
 - `interprete speak` requires `--output PATH` (write audio to file) or `--output -` (write raw audio bytes to `stdout`). Status messages are written to `stderr`, and omitting `--voice` falls back to `defaults.tts_voice` (`M1`).
+- `interprete bench` runs CPU latency and RTF benchmarks across installed ONNX engines (`--iterations N` controls measured runs per engine; `--json` emits structured results).

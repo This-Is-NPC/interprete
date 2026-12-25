@@ -1,7 +1,7 @@
 ---
 use_cases:
-  UC-audio-01: {dirty: true}
-  UC-audio-02: {dirty: true}
+  UC-audio-01: {dirty: false}
+  UC-audio-02: {dirty: false}
 ---
 
 # Batch & Streaming Audio Use Cases
@@ -18,7 +18,7 @@ use_cases:
   1. Driving Adapter (`http::audio::transcriptions`) parses and validates the multipart upload, extracting audio bytes, resolved `AudioFormat`, optional `model`, and optional `language`.
   2. `AudioService::transcribe_bytes` decodes (`decode_wav_mono_f32` / `pcm16_le_to_f32` / `AudioCodec::decode_ogg_opus`) and resamples (`domain::audio::resample_mono`) audio to `16 kHz` mono PCM in a blocking task.
   3. `AudioService::transcribe_bytes` acquires a permit from the bounded STT semaphore (`stt_semaphore.try_acquire_owned()`) and obtains an `EngineLease<dyn SttEngine>` via `ModelService::resolve_stt(model)`.
-  4. `SttEngine::transcribe(pcm_16k, language)` runs inference and returns `TranscriptResult`; the `EngineLease` and semaphore permit drop on completion.
+  4. `SttEngine::transcribe(pcm_16k, language)` (`ParakeetSttEngine` or `WhisperSttEngine`) runs inference and returns `TranscriptResult`; the `EngineLease` and semaphore permit drop on completion.
   5. Driving Adapter returns JSON `{ text, language, duration_ms, segments }`; audio buffer is dropped without writing to disk and transcript text is omitted from `info` logs.
 - **Extensions:**
   - `1a.` Body exceeds `32 MiB` -> returns `413 PAYLOAD_TOO_LARGE` JSON envelope.
@@ -33,7 +33,7 @@ sequenceDiagram
   participant DA as Driving Adapter: http::audio
   participant APP as Application: AudioService / ModelService
   participant DOM as Domain: audio::resample_mono
-  participant DRV as Driven Adapter: LibOpusCodec / SttEngine
+  participant DRV as Driven Adapter: LibOpusCodec / ParakeetSttEngine / WhisperSttEngine
 
   DA->>APP: transcribe_bytes(audio_bytes, format, model, language)
   opt format == opus

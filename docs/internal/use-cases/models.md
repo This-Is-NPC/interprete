@@ -1,6 +1,6 @@
 ---
 use_cases:
-  UC-models-01: {dirty: true}
+  UC-models-01: {dirty: false}
 ---
 
 # Model Lifecycle Use Cases

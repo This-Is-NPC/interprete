@@ -31,7 +31,7 @@
 
 ### 3. `ModelManifest`, `ModelRecord`, & `EngineLease`
 - **Owner:** `Domain` (`src/domain/model.rs`) for catalog schemas; `Application` (`src/application/model_service.rs`) for `EngineLease<T>` and lifecycle state; `Driven Adapter` (`src/adapters/driven/model_cache.rs`) for `$DATA_DIR/models/<id>/` files.
-- **Fields:** `ModelManifest` carries `id`, `name`, `kind` (`stt` | `tts` | `vad`), `engine`, `license`, `size_mb`, `languages`, `artifacts: Vec<{ filename, url, sha256 }>`; `ModelRecord` adds live `installed` and lock-free `loaded` flags.
+- **Fields:** `ModelManifest` carries `id`, `name`, `kind` (`stt` | `tts` | `vad`), `engine`, `license`, `size_mb`, `languages`, `artifacts: Vec<{ filename, url, sha256 }>`; `ModelRecord` adds live `installed` and lock-free `loaded` flags. Built-in STT models are `parakeet-tdt-0.6b-v3-int8` and `whisper-small-int8`; TTS models are `supertonic-2-onnx`, `pocket-tts-onnx`, `piper-pt-br-faber`, and `kokoro-82m-onnx`; VAD is `silero-vad`.
 - **`EngineLease<T>`:** RAII usage guard holding `Arc<T>`, `model_id`, and shared usage table `{ active, last_used }`. Acquiring a lease increments `active` and updates `last_used`; dropping the lease decrements `active` and refreshes `last_used`.
 - **Invariants:**
   - `model_id` is `1..=128` ASCII `[a-zA-Z0-9._-]` characters and neither `.` nor `..`; artifact filenames are relative paths with normal components only.

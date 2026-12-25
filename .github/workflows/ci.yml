@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_BACKTRACE: "1"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check and build (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libopus-dev \
+            pkg-config \
+            cmake \
+            build-essential
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deny 0.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="0.22.1"
+          ARCHIVE="cargo-deny-${VERSION}-x86_64-unknown-linux-musl"
+          mkdir -p "${HOME}/.cargo/bin"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/${VERSION}/${ARCHIVE}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${HOME}/.cargo/bin" "${ARCHIVE}/cargo-deny"
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.cargo/bin/cargo-deny" --version
+
+      - name: Run repository checks
+        shell: bash
+        env:
+          INTERPRETE_REQUIRE_CARGO_DENY: "1"
+          USECASES_STRICT_CLEAN: "1"
+        run: ./scripts/check
+
+      - name: Verify release build
+        shell: bash
+        run: ./scripts/build
