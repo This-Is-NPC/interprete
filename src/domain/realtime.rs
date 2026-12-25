@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::domain::audio::RealtimeAudioFormat;
+use crate::domain::voice::VoiceInput;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VadConfig {
@@ -42,7 +43,7 @@ pub enum ClientEvent {
         #[serde(default)]
         language: Option<String>,
         #[serde(default)]
-        voice: Option<String>,
+        voice: Option<VoiceInput>,
         #[serde(default)]
         vad: VadConfig,
         #[serde(default)]
@@ -57,7 +58,7 @@ pub enum ClientEvent {
         utterance_id: String,
         text: String,
         #[serde(default)]
-        voice: Option<String>,
+        voice: Option<VoiceInput>,
         #[serde(default)]
         speed: Option<f32>,
         #[serde(default)]
@@ -77,7 +78,7 @@ pub enum ServerEvent {
     SessionReady {
         input_format: RealtimeAudioFormat,
         output_format: RealtimeAudioFormat,
-        voice: String,
+        voice_engine: String,
         stt_model: String,
         vad_enabled: bool,
     },

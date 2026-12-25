@@ -65,7 +65,7 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
             artifacts: vec![ModelArtifact {
                 filename: "silero_vad.onnx".into(),
                 url: "https://github.com/snakers4/silero-vad/raw/v5.1.2/src/silero_vad/data/silero_vad.onnx".into(),
-                sha256: "2b2a47528c2544f0806e67996281c1a3a9d6a1a4e5b52172f40b6248e5e6c8f5".into(),
+                sha256: "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c7c279d879514".into(),
             }],
         },
         ModelManifest {
@@ -125,6 +125,11 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
             languages: vec!["pt-BR".into(), "en-US".into()],
             artifacts: vec![
                 ModelArtifact {
+                    filename: "tokenizer.model".into(),
+                    url: "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/tokenizer.model".into(),
+                    sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                },
+                ModelArtifact {
                     filename: "mimi_encoder.onnx".into(),
                     url: "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/mimi_encoder.onnx".into(),
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
@@ -137,6 +142,11 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
                 ModelArtifact {
                     filename: "flow_lm_main.onnx".into(),
                     url: "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/flow_lm_main.onnx".into(),
+                    sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                },
+                ModelArtifact {
+                    filename: "flow_lm_flow.onnx".into(),
+                    url: "https://huggingface.co/KevinAHM/pocket-tts-onnx/resolve/main/onnx/flow_lm_flow.onnx".into(),
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
                 },
                 ModelArtifact {

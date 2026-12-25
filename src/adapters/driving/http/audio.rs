@@ -13,13 +13,13 @@ use crate::application::audio_service::SpeechRequest;
 use crate::application::ports::TranscriptResult;
 use crate::domain::audio::AudioFormat;
 use crate::domain::error::DomainError;
-use crate::domain::voice::FxProfile;
+use crate::domain::voice::{FxProfile, VoiceInput};
 
 #[derive(Debug, Deserialize)]
 pub struct SpeechJsonRequest {
     #[serde(default)]
     pub model: Option<String>,
-    pub voice: String,
+    pub voice: VoiceInput,
     pub input: String,
     #[serde(default)]
     pub response_format: AudioFormat,
@@ -114,7 +114,7 @@ pub async fn speech(
     let bytes = state
         .audio
         .synthesize_speech(SpeechRequest {
-            voice_id: req.voice,
+            voice: req.voice.into_spec(),
             input: req.input,
             response_format: format,
             speed: req.speed,
@@ -123,7 +123,6 @@ pub async fn speech(
         })
         .await?;
 
-    // Stream response in 16 KiB chunks so consumers can begin playback immediately.
     let chunks: Vec<Result<Bytes, std::io::Error>> = bytes
         .chunks(16 * 1024)
         .map(|c| Ok(Bytes::copy_from_slice(c)))

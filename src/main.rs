@@ -4,14 +4,12 @@ use std::process::ExitCode;
 use clap::Parser;
 use interprete::adapters::driving::cli::{Cli, Commands, ModelsAction, VoicesAction};
 use interprete::adapters::driving::http::{serve_tcp, serve_unix};
+use interprete::application::audio_service::SpeechRequest;
 use interprete::composition::app::{AppContainer, init_tracing};
 use interprete::composition::config::{AppConfig, BindTarget};
 use interprete::domain::audio::AudioFormat;
 use interprete::domain::error::DomainError;
-use interprete::domain::voice::{
-    BlendComponent, BlendMethod, FxConfig, PresetSource, ProsodyConfig, TtsEngineKind, VoiceBlend,
-    VoiceFilter, VoicePreset,
-};
+use interprete::domain::voice::{VoiceFilter, VoiceSpec};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -38,7 +36,13 @@ async fn run(cli: Cli) -> Result<(), DomainError> {
             auth_token,
         } => run_serve(cfg, socket, listen, auth_token).await,
         Commands::Models { action } => run_models(cfg, action).await,
-        Commands::Voices { action } => run_voices(cfg, action).await,
+        Commands::Voices { action } => run_voices(cfg, action),
+        Commands::Speak {
+            text,
+            voice,
+            format,
+            output,
+        } => run_speak(cfg, text, voice, &format, output).await,
         Commands::Doctor { json } => run_doctor(cfg, json),
     }
 }
@@ -119,22 +123,14 @@ async fn run_models(cfg: AppConfig, action: ModelsAction) -> Result<(), DomainEr
     }
 }
 
-async fn run_voices(cfg: AppConfig, action: VoicesAction) -> Result<(), DomainError> {
+fn run_voices(cfg: AppConfig, action: VoicesAction) -> Result<(), DomainError> {
     let app = AppContainer::build(cfg);
     match action {
-        VoicesAction::List {
-            language,
-            tag,
-            json,
-        } => {
-            let voices = app
-                .voices
-                .list(&VoiceFilter {
-                    language,
-                    tag,
-                    engine: None,
-                })
-                .await?;
+        VoicesAction::List { language, json } => {
+            let voices = app.audio.list_base_voices(&VoiceFilter {
+                language,
+                engine: None,
+            });
             if json {
                 println!(
                     "{}",
@@ -143,106 +139,42 @@ async fn run_voices(cfg: AppConfig, action: VoicesAction) -> Result<(), DomainEr
                 );
             } else {
                 for v in voices {
-                    println!(
-                        "{:<22} {:<8} {:<10} {:<8} {}",
-                        v.id,
-                        v.language,
-                        v.engine.as_str(),
-                        format!("{:?}", v.source).to_lowercase(),
-                        v.name
-                    );
+                    println!("{:<18} {:<8} {}", v.id, v.language, v.engine.as_str());
                 }
             }
             Ok(())
         }
-        VoicesAction::Preview {
-            id,
-            text,
-            format,
-            output,
-        } => {
-            let fmt = AudioFormat::parse_loose(&format)?;
-            let preset = app.voices.get(&id).await?;
-            let bytes = app
-                .audio
-                .synthesize_with_preset(&preset, &text, fmt, None, None, None)
-                .await?;
-            if let Some(path) = output {
-                tokio::fs::write(&path, &bytes)
-                    .await
-                    .map_err(|e| DomainError::Internal(e.to_string()))?;
-                println!("Wrote {} bytes to {}", bytes.len(), path.display());
-            } else {
-                println!("Synthesized {} bytes ({})", bytes.len(), fmt.content_type());
-            }
-            Ok(())
-        }
-        VoicesAction::Create {
-            id,
-            name,
-            language,
-            engine,
-            blend,
-            reference_audio,
-        } => create_voice_cli(&app, id, name, language, &engine, &blend, reference_audio).await,
     }
 }
 
-async fn create_voice_cli(
-    app: &AppContainer,
-    id: String,
-    name: String,
-    language: String,
-    engine: &str,
-    blend: &str,
-    reference_audio: Option<PathBuf>,
+async fn run_speak(
+    cfg: AppConfig,
+    text: String,
+    voice: String,
+    format: &str,
+    output: Option<PathBuf>,
 ) -> Result<(), DomainError> {
-    let engine_kind = match engine {
-        "kokoro" => TtsEngineKind::Kokoro,
-        "pocket_tts" => TtsEngineKind::PocketTts,
-        "piper" => TtsEngineKind::Piper,
-        other => {
-            return Err(DomainError::Validation(format!(
-                "unknown TTS engine '{other}'"
-            )));
-        }
-    };
-
-    let components = parse_blend_spec(blend)?;
-    let ref_bytes = match reference_audio {
-        Some(path) => Some(
-            tokio::fs::read(&path)
-                .await
-                .map_err(|e| DomainError::Validation(e.to_string()))?,
-        ),
-        None => None,
-    };
-
-    let preset = VoicePreset {
-        id,
-        name,
-        description: String::new(),
-        language,
-        tags: Vec::new(),
-        engine: engine_kind,
-        blend: if engine_kind == TtsEngineKind::Kokoro {
-            Some(VoiceBlend {
-                method: BlendMethod::Slerp,
-                components,
-            })
-        } else {
-            None
-        },
-        reference: None,
-        prosody: ProsodyConfig::default(),
-        fx: FxConfig::default(),
-        source: PresetSource::User,
-    };
-    let created = app.voices.create(preset, ref_bytes.as_deref()).await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&created).map_err(|e| DomainError::Internal(e.to_string()))?
-    );
+    let app = AppContainer::build(cfg);
+    let fmt = AudioFormat::parse_loose(format)?;
+    let bytes = app
+        .audio
+        .synthesize_speech(SpeechRequest {
+            voice: VoiceSpec::from_base_voice(voice),
+            input: text,
+            response_format: fmt,
+            speed: None,
+            language: None,
+            fx: None,
+        })
+        .await?;
+    if let Some(path) = output {
+        tokio::fs::write(&path, &bytes)
+            .await
+            .map_err(|e| DomainError::Internal(e.to_string()))?;
+        println!("Wrote {} bytes to {}", bytes.len(), path.display());
+    } else {
+        println!("Synthesized {} bytes ({})", bytes.len(), fmt.content_type());
+    }
     Ok(())
 }
 
@@ -275,23 +207,4 @@ fn run_doctor(cfg: AppConfig, json: bool) -> Result<(), DomainError> {
         );
     }
     Ok(())
-}
-
-fn parse_blend_spec(spec: &str) -> Result<Vec<BlendComponent>, DomainError> {
-    let mut out = Vec::new();
-    for item in spec.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (voice, weight_str) = trimmed.split_once(':').unwrap_or((trimmed, "1.0"));
-        let weight: f32 = weight_str
-            .parse()
-            .map_err(|_| DomainError::Validation(format!("invalid blend weight '{weight_str}'")))?;
-        out.push(BlendComponent {
-            voice: voice.trim().to_string(),
-            weight,
-        });
-    }
-    Ok(out)
 }

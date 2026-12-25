@@ -86,29 +86,70 @@ impl HealthService {
     }
 
     pub fn doctor(&self) -> DoctorReport {
-        let ort_available = self
-            .ort_dylib_hint
-            .as_deref()
-            .is_some_and(|p| std::path::Path::new(p).exists())
-            || std::env::var("ORT_DYLIB_PATH").is_ok_and(|p| std::path::Path::new(&p).exists())
-            || [
-                "/usr/lib/libonnxruntime.so",
-                "/usr/local/lib/libonnxruntime.so",
-                "/usr/lib64/libonnxruntime.so",
-            ]
-            .iter()
-            .any(|p| std::path::Path::new(p).exists());
+        let resolved_hint = self.resolve_ort_dylib_hint();
+        let ort_available = resolved_hint.is_some();
 
         DoctorReport {
             arch: std::env::consts::ARCH,
             cpu_threads: std::thread::available_parallelism().map_or(1, usize::from),
             cpu_features: detect_cpu_features(),
             ort_dylib_available: ort_available,
-            ort_dylib_hint: self.ort_dylib_hint.clone(),
+            ort_dylib_hint: resolved_hint.or_else(|| self.ort_dylib_hint.clone()),
             rss_mb: read_process_rss_mb(),
             models: self.models.list(),
         }
     }
+
+    fn resolve_ort_dylib_hint(&self) -> Option<String> {
+        if let Some(hint) = &self.ort_dylib_hint
+            && std::path::Path::new(hint).exists()
+        {
+            return Some(hint.clone());
+        }
+        if let Ok(path) = std::env::var("ORT_DYLIB_PATH")
+            && std::path::Path::new(&path).exists()
+        {
+            return Some(path);
+        }
+        for candidate in [
+            "/usr/lib/libonnxruntime.so",
+            "/usr/local/lib/libonnxruntime.so",
+            "/usr/lib64/libonnxruntime.so",
+        ] {
+            if std::path::Path::new(candidate).exists() {
+                return Some(candidate.to_string());
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let uv_cache = std::path::PathBuf::from(home).join(".cache/uv/archive-v0");
+            if let Some(found) = find_ort_in_dir(&uv_cache, 5) {
+                return Some(found.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+}
+
+fn find_ort_in_dir(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("libonnxruntime.so")
+        {
+            return Some(path);
+        }
+        if path.is_dir()
+            && let Some(found) = find_ort_in_dir(&path, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn read_process_rss_mb() -> f64 {

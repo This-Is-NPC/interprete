@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 use crate::application::ports::{ModelRepository, SttEngine, TtsEngine, VadEngine};
 use crate::domain::error::DomainError;
 use crate::domain::model::{ModelRecord, builtin_catalog, find_manifest};
-use crate::domain::voice::TtsEngineKind;
+use crate::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceFilter, builtin_base_voices};
 
 pub struct ModelService {
     repo: Arc<dyn ModelRepository>,
@@ -55,6 +55,23 @@ impl ModelService {
                     loaded,
                 }
             })
+            .collect()
+    }
+
+    /// Returns read-only base voices discovered from registered TTS engines and built-in catalog.
+    pub fn list_base_voices(&self, filter: &VoiceFilter) -> Vec<BaseVoiceInfo> {
+        let mut by_key: BTreeMap<(String, String), BaseVoiceInfo> = BTreeMap::new();
+        for voice in builtin_base_voices() {
+            by_key.insert((voice.engine.as_str().to_string(), voice.id.clone()), voice);
+        }
+        for engine in self.tts_engines.values() {
+            for voice in engine.list_base_voices() {
+                by_key.insert((voice.engine.as_str().to_string(), voice.id.clone()), voice);
+            }
+        }
+        by_key
+            .into_values()
+            .filter(|v| v.matches_filter(filter))
             .collect()
     }
 
@@ -183,7 +200,7 @@ mod tests {
     use super::*;
     use crate::application::ports::{SynthesisOutput, TranscriptResult};
     use crate::domain::model::ModelManifest;
-    use crate::domain::voice::VoicePreset;
+    use crate::domain::voice::VoiceSpec;
 
     struct DummyRepo;
     #[async_trait]
@@ -244,9 +261,12 @@ mod tests {
         fn unload(&self) {
             self.0.store(false, Ordering::Relaxed);
         }
+        fn list_base_voices(&self) -> Vec<BaseVoiceInfo> {
+            vec![]
+        }
         async fn synthesize(
             &self,
-            _: &VoicePreset,
+            _: &VoiceSpec,
             _: &str,
             _: Option<f32>,
             _: Option<&str>,

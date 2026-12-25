@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::application::voice_service::ReferenceLimits;
 use crate::domain::error::DomainError;
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -16,8 +15,6 @@ pub struct AppConfig {
     pub runtime: RuntimeConfig,
     #[serde(default)]
     pub defaults: DefaultsConfig,
-    #[serde(default)]
-    pub limits: LimitsConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -76,36 +73,6 @@ impl Default for DefaultsConfig {
             stt_model: default_stt_model(),
             tts_voice: default_tts_voice(),
             vad_model: default_vad_model(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct LimitsConfig {
-    #[serde(default = "default_max_ref_bytes")]
-    pub max_ref_audio_bytes: usize,
-    #[serde(default = "default_min_ref_secs")]
-    pub min_ref_audio_secs: f32,
-    #[serde(default = "default_max_ref_secs")]
-    pub max_ref_audio_secs: f32,
-}
-
-impl Default for LimitsConfig {
-    fn default() -> Self {
-        Self {
-            max_ref_audio_bytes: default_max_ref_bytes(),
-            min_ref_audio_secs: default_min_ref_secs(),
-            max_ref_audio_secs: default_max_ref_secs(),
-        }
-    }
-}
-
-impl LimitsConfig {
-    pub fn as_reference_limits(&self) -> ReferenceLimits {
-        ReferenceLimits {
-            max_bytes: self.max_ref_audio_bytes,
-            min_secs: self.min_ref_audio_secs,
-            max_secs: self.max_ref_audio_secs,
         }
     }
 }
@@ -202,19 +169,10 @@ fn default_stt_model() -> String {
     "parakeet-tdt-0.6b-v3-int8".into()
 }
 fn default_tts_voice() -> String {
-    "tactical_mentor_br".into()
+    "pm_alex".into()
 }
 fn default_vad_model() -> String {
     "silero-vad".into()
-}
-const fn default_max_ref_bytes() -> usize {
-    5 * 1024 * 1024
-}
-const fn default_min_ref_secs() -> f32 {
-    1.0
-}
-const fn default_max_ref_secs() -> f32 {
-    30.0
 }
 
 #[cfg(test)]

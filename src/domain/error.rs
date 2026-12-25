@@ -8,12 +8,6 @@ pub enum DomainError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    #[error("factory preset is immutable: {0}")]
-    FactoryPresetImmutable(String),
-
-    #[error("conflict: {0}")]
-    Conflict(String),
-
     #[error("capacity exhausted: {0}")]
     CapacityExhausted(String),
 
@@ -38,8 +32,6 @@ impl DomainError {
         match self {
             Self::Validation(_) => "VALIDATION_ERROR",
             Self::NotFound(_) => "NOT_FOUND",
-            Self::FactoryPresetImmutable(_) => "FACTORY_PRESET_IMMUTABLE",
-            Self::Conflict(_) => "CONFLICT",
             Self::CapacityExhausted(_) => "CAPACITY_EXHAUSTED",
             Self::ModelNotInstalled(_) => "MODEL_NOT_INSTALLED",
             Self::RuntimeUnavailable(_) => "RUNTIME_UNAVAILABLE",
@@ -53,9 +45,7 @@ impl DomainError {
         match self {
             Self::Validation(_) => 400,
             Self::Unauthorized(_) => 401,
-            Self::FactoryPresetImmutable(_) => 403,
             Self::NotFound(_) => 404,
-            Self::Conflict(_) => 409,
             Self::CapacityExhausted(_) => 429,
             Self::ModelNotInstalled(_) | Self::RuntimeUnavailable(_) => 503,
             Self::Integrity(_) | Self::Internal(_) => 500,

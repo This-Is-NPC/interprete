@@ -6,16 +6,15 @@ use tracing::info;
 
 use crate::application::model_service::ModelService;
 use crate::application::ports::{AudioCodec, TranscriptResult};
-use crate::application::voice_service::VoiceService;
 use crate::domain::audio::{
-    AudioFormat, STT_SAMPLE_RATE, apply_fx, apply_gain_db, chunk_text, decode_wav_mono_f32,
-    encode_wav_pcm16, f32_to_pcm16_le, pcm16_le_to_f32, resample_mono,
+    AudioFormat, STT_SAMPLE_RATE, TTS_SAMPLE_RATE, apply_fx, apply_gain_db, chunk_text,
+    decode_wav_mono_f32, encode_wav_pcm16, f32_to_pcm16_le, pcm16_le_to_f32, resample_mono,
 };
 use crate::domain::error::DomainError;
-use crate::domain::voice::{FxProfile, VoicePreset};
+use crate::domain::voice::{BaseVoiceInfo, FxProfile, VoiceFilter, VoiceSpec};
 
 pub struct SpeechRequest {
-    pub voice_id: String,
+    pub voice: VoiceSpec,
     pub input: String,
     pub response_format: AudioFormat,
     pub speed: Option<f32>,
@@ -25,7 +24,6 @@ pub struct SpeechRequest {
 
 pub struct AudioService {
     models: Arc<ModelService>,
-    voices: Arc<VoiceService>,
     codec: Arc<dyn AudioCodec>,
     default_stt_model: String,
     stt_semaphore: Arc<Semaphore>,
@@ -35,7 +33,6 @@ pub struct AudioService {
 impl AudioService {
     pub fn new(
         models: Arc<ModelService>,
-        voices: Arc<VoiceService>,
         codec: Arc<dyn AudioCodec>,
         default_stt_model: String,
         max_stt_concurrency: usize,
@@ -43,7 +40,6 @@ impl AudioService {
     ) -> Self {
         Self {
             models,
-            voices,
             codec,
             default_stt_model,
             stt_semaphore: Arc::new(Semaphore::new(max_stt_concurrency.max(1))),
@@ -57,6 +53,10 @@ impl AudioService {
 
     pub fn default_stt_model(&self) -> &str {
         &self.default_stt_model
+    }
+
+    pub fn list_base_voices(&self, filter: &VoiceFilter) -> Vec<BaseVoiceInfo> {
+        self.models.list_base_voices(filter)
     }
 
     pub async fn transcribe_bytes(
@@ -118,33 +118,12 @@ impl AudioService {
     }
 
     pub async fn synthesize_speech(&self, req: SpeechRequest) -> Result<Vec<u8>, DomainError> {
-        let preset = self.voices.get(&req.voice_id).await?;
-        self.synthesize_with_preset(
-            &preset,
-            &req.input,
-            req.response_format,
-            req.speed,
-            req.language.as_deref(),
-            req.fx,
-        )
-        .await
-    }
-
-    pub async fn synthesize_with_preset(
-        &self,
-        preset: &VoicePreset,
-        input: &str,
-        format: AudioFormat,
-        speed: Option<f32>,
-        language: Option<&str>,
-        fx_override: Option<FxProfile>,
-    ) -> Result<Vec<u8>, DomainError> {
-        if input.trim().is_empty() {
+        if req.input.trim().is_empty() {
             return Err(DomainError::Validation(
                 "speech input text cannot be empty".into(),
             ));
         }
-        preset.validate()?;
+        req.voice.validate()?;
 
         let _permit = self
             .tts_semaphore
@@ -153,19 +132,19 @@ impl AudioService {
             .map_err(|_| DomainError::CapacityExhausted("TTS concurrency limit reached".into()))?;
 
         let started = Instant::now();
-        let engine = self.models.resolve_tts(preset.engine).await?;
-        let chunks = chunk_text(input);
+        let engine = self.models.resolve_tts(req.voice.engine).await?;
+        let chunks = chunk_text(&req.input);
 
         let mut full_samples = Vec::new();
-        let mut sample_rate = crate::domain::audio::TTS_SAMPLE_RATE;
+        let mut sample_rate = TTS_SAMPLE_RATE;
 
         for sentence in chunks {
             let mut out = engine
-                .synthesize(preset, &sentence, speed, language)
+                .synthesize(&req.voice, &sentence, req.speed, req.language.as_deref())
                 .await?;
             sample_rate = out.sample_rate;
-            apply_gain_db(&mut out.samples, preset.prosody.gain_db);
-            let fx = fx_override.unwrap_or(preset.fx.profile);
+            apply_gain_db(&mut out.samples, req.voice.prosody.gain_db);
+            let fx = req.fx.unwrap_or(req.voice.fx.profile);
             apply_fx(&mut out.samples, sample_rate, fx);
             full_samples.extend_from_slice(&out.samples);
         }
@@ -180,34 +159,34 @@ impl AudioService {
 
         info!(
             target: "interprete::tts",
-            engine = preset.engine.as_str(),
-            voice_id = %preset.id,
+            engine = req.voice.engine.as_str(),
             audio_ms = (audio_secs * 1000.0) as u64,
             latency_ms = started.elapsed().as_millis() as u64,
             rtf = rtf,
             "speech synthesis completed"
         );
 
-        self.encode_samples(&full_samples, sample_rate, format)
+        self.encode_samples(&full_samples, sample_rate, req.response_format)
     }
 
     pub async fn synthesize_sentence_pcm(
         &self,
-        preset: &VoicePreset,
+        voice: &VoiceSpec,
         sentence: &str,
         speed: Option<f32>,
         language: Option<&str>,
     ) -> Result<(Vec<f32>, u32), DomainError> {
+        voice.validate()?;
         let _permit = self
             .tts_semaphore
             .clone()
             .try_acquire_owned()
             .map_err(|_| DomainError::CapacityExhausted("TTS concurrency limit reached".into()))?;
 
-        let engine = self.models.resolve_tts(preset.engine).await?;
-        let mut out = engine.synthesize(preset, sentence, speed, language).await?;
-        apply_gain_db(&mut out.samples, preset.prosody.gain_db);
-        apply_fx(&mut out.samples, out.sample_rate, preset.fx.profile);
+        let engine = self.models.resolve_tts(voice.engine).await?;
+        let mut out = engine.synthesize(voice, sentence, speed, language).await?;
+        apply_gain_db(&mut out.samples, voice.prosody.gain_db);
+        apply_fx(&mut out.samples, out.sample_rate, voice.fx.profile);
         Ok((out.samples, out.sample_rate))
     }
 

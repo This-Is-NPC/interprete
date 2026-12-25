@@ -3,7 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use crate::adapters::driven::fs_voice_store::FsVoicePresetStore;
 use crate::adapters::driven::model_cache::FsModelCache;
 use crate::adapters::driven::opus_codec::LibOpusCodec;
 use crate::adapters::driven::ort_runtime::OrtRuntime;
@@ -15,17 +14,13 @@ use crate::adapters::driving::http::HttpState;
 use crate::application::audio_service::AudioService;
 use crate::application::health_service::HealthService;
 use crate::application::model_service::ModelService;
-use crate::application::ports::{
-    AudioCodec, ModelRepository, SttEngine, TtsEngine, VadEngine, VoicePresetStore,
-};
+use crate::application::ports::{AudioCodec, ModelRepository, SttEngine, TtsEngine, VadEngine};
 use crate::application::realtime_service::RealtimeService;
-use crate::application::voice_service::VoiceService;
 use crate::composition::config::AppConfig;
-use crate::domain::voice::TtsEngineKind;
+use crate::domain::voice::{TtsEngineKind, VoiceSpec};
 
 pub struct AppContainer {
     pub models: Arc<ModelService>,
-    pub voices: Arc<VoiceService>,
     pub audio: Arc<AudioService>,
     pub health: Arc<HealthService>,
     pub realtime: Arc<RealtimeService>,
@@ -41,8 +36,6 @@ impl AppContainer {
         );
 
         let model_repo: Arc<dyn ModelRepository> = Arc::new(FsModelCache::new(&data_dir));
-        let voice_store: Arc<dyn VoicePresetStore> =
-            Arc::new(FsVoicePresetStore::new(data_dir.clone()));
         let audio_codec: Arc<dyn AudioCodec> = Arc::new(LibOpusCodec::new());
 
         let mut stt_engines: HashMap<String, Arc<dyn SttEngine>> = HashMap::new();
@@ -78,7 +71,6 @@ impl AppContainer {
         Self::with_dependencies(
             config,
             model_repo,
-            voice_store,
             audio_codec,
             stt_engines,
             tts_engines,
@@ -86,11 +78,9 @@ impl AppContainer {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn with_dependencies(
         config: AppConfig,
         model_repo: Arc<dyn ModelRepository>,
-        voice_store: Arc<dyn VoicePresetStore>,
         audio_codec: Arc<dyn AudioCodec>,
         stt_engines: HashMap<String, Arc<dyn SttEngine>>,
         tts_engines: HashMap<TtsEngineKind, Arc<dyn TtsEngine>>,
@@ -104,13 +94,8 @@ impl AppContainer {
             vad_engine,
             config.runtime.idle_unload_secs,
         ));
-        let voices = Arc::new(VoiceService::new(
-            voice_store,
-            config.limits.as_reference_limits(),
-        ));
         let audio = Arc::new(AudioService::new(
             Arc::clone(&models),
-            Arc::clone(&voices),
             audio_codec,
             config.defaults.stt_model.clone(),
             config.runtime.max_stt_concurrency,
@@ -123,15 +108,13 @@ impl AppContainer {
         ));
         let realtime = Arc::new(RealtimeService::new(
             Arc::clone(&models),
-            Arc::clone(&voices),
             Arc::clone(&audio),
-            config.defaults.tts_voice.clone(),
+            VoiceSpec::from_base_voice(config.defaults.tts_voice.clone()),
             active_sessions,
         ));
 
         Self {
             models,
-            voices,
             audio,
             health,
             realtime,
@@ -142,7 +125,6 @@ impl AppContainer {
     pub fn http_state(&self) -> HttpState {
         HttpState {
             health: Arc::clone(&self.health),
-            voices: Arc::clone(&self.voices),
             audio: Arc::clone(&self.audio),
             realtime: Arc::clone(&self.realtime),
             auth_token: self.config.server.auth_token.clone(),
@@ -157,7 +139,11 @@ impl AppContainer {
                 ticker.tick().await;
                 let evicted = models.evict_idle().await;
                 for model_id in evicted {
-                    tracing::info!(target: "interprete::models", model_id = %model_id, "evicted idle model");
+                    tracing::info!(
+                        target: "interprete::models",
+                        model_id = %model_id,
+                        "evicted idle model"
+                    );
                 }
             }
         })

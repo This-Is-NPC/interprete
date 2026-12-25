@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::error::DomainError;
 use crate::domain::model::ModelManifest;
-use crate::domain::voice::{TtsEngineKind, VoiceFilter, VoicePreset};
+use crate::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceSpec};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptSegment {
@@ -47,9 +47,10 @@ pub trait TtsEngine: Send + Sync {
     fn model_id(&self) -> &str;
     fn is_loaded(&self) -> bool;
     fn unload(&self);
+    fn list_base_voices(&self) -> Vec<BaseVoiceInfo>;
     async fn synthesize(
         &self,
-        preset: &VoicePreset,
+        voice: &VoiceSpec,
         text: &str,
         speed_override: Option<f32>,
         language_override: Option<&str>,
@@ -61,20 +62,6 @@ pub trait VadEngine: Send + Sync {
     fn is_loaded(&self) -> bool;
     fn unload(&self);
     fn speech_probability(&self, pcm_16k_frame: &[f32]) -> Result<f32, DomainError>;
-}
-
-#[async_trait]
-pub trait VoicePresetStore: Send + Sync {
-    async fn list(&self, filter: &VoiceFilter) -> Result<Vec<VoicePreset>, DomainError>;
-    async fn get(&self, id: &str) -> Result<Option<VoicePreset>, DomainError>;
-    async fn save(&self, preset: &VoicePreset) -> Result<(), DomainError>;
-    async fn delete(&self, id: &str) -> Result<bool, DomainError>;
-    async fn store_reference_audio(
-        &self,
-        preset_id: &str,
-        wav_bytes: &[u8],
-    ) -> Result<String, DomainError>;
-    fn resolve_reference_path(&self, rel_path: &str) -> Result<PathBuf, DomainError>;
 }
 
 #[async_trait]

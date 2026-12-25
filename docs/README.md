@@ -4,7 +4,7 @@
 | --- | --- |
 | [README.md](../README.md) | What is Intérprete and how do I start using it? |
 | [configuration.md](configuration.md) | What runtime config keys, environment variables, and defaults exist? |
-| [design.md](design.md) | How is the service designed across audio pipelines, voice presets, and models? |
+| [design.md](design.md) | How is the service designed across audio pipelines, stateless voice synthesis, and models? |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | How do I build, test, lint, and update docs from source? |
 | [gaps.md](gaps.md) | Which architecture gaps or defects are currently open? |
 | [internal/architecture.md](internal/architecture.md) | What architectural style, roles, and module boundaries govern the codebase? |

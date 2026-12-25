@@ -7,18 +7,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use interprete::adapters::driven::fs_voice_store::FsVoicePresetStore;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use interprete::adapters::driven::model_cache::FsModelCache;
 use interprete::adapters::driven::opus_codec::LibOpusCodec;
 use interprete::application::ports::{
     AudioCodec, ModelRepository, SttEngine, SynthesisOutput, TranscriptResult, TranscriptSegment,
-    TtsEngine, VadEngine, VoicePresetStore,
+    TtsEngine, VadEngine,
 };
 use interprete::composition::app::AppContainer;
 use interprete::composition::config::AppConfig;
 use interprete::domain::audio::TTS_SAMPLE_RATE;
 use interprete::domain::error::DomainError;
-use interprete::domain::voice::{TtsEngineKind, VoicePreset};
+use interprete::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceSpec, builtin_base_voices};
 use tempfile::TempDir;
 
 pub struct SyntheticStt {
@@ -104,13 +105,37 @@ impl TtsEngine for SyntheticTts {
         self.loaded.store(false, Ordering::Relaxed);
     }
 
+    fn list_base_voices(&self) -> Vec<BaseVoiceInfo> {
+        builtin_base_voices()
+            .into_iter()
+            .filter(|v| v.engine == self.kind)
+            .collect()
+    }
+
     async fn synthesize(
         &self,
-        _preset: &VoicePreset,
+        voice: &VoiceSpec,
         text: &str,
         _speed_override: Option<f32>,
         _language_override: Option<&str>,
     ) -> Result<SynthesisOutput, DomainError> {
+        voice.validate()?;
+        if self.kind == TtsEngineKind::Kokoro {
+            let _ = voice.resolved_blend()?;
+        }
+        if self.kind == TtsEngineKind::PocketTts
+            && let Some(ref_b64) = &voice.reference_audio_b64
+        {
+            let decoded = BASE64
+                .decode(ref_b64)
+                .map_err(|err| DomainError::Validation(format!("invalid base64 ref: {err}")))?;
+            if decoded.is_empty() {
+                return Err(DomainError::Validation(
+                    "reference_audio_b64 decoded to empty payload".into(),
+                ));
+            }
+        }
+
         self.loaded.store(true, Ordering::Relaxed);
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
@@ -170,8 +195,6 @@ pub fn build_test_app(auth_token: Option<&str>, tts_delay_ms: u64) -> (AppContai
     cfg.server.auth_token = auth_token.map(str::to_string);
 
     let repo: Arc<dyn ModelRepository> = Arc::new(FsModelCache::new(dir.path()));
-    let store: Arc<dyn VoicePresetStore> =
-        Arc::new(FsVoicePresetStore::new(dir.path().to_path_buf()));
     let codec: Arc<dyn AudioCodec> = Arc::new(LibOpusCodec::new());
 
     let mut stt_engines: HashMap<String, Arc<dyn SttEngine>> = HashMap::new();
@@ -199,8 +222,7 @@ pub fn build_test_app(auth_token: Option<&str>, tts_delay_ms: u64) -> (AppContai
     );
 
     let vad: Arc<dyn VadEngine> = Arc::new(EnergyVad::new());
-    let app =
-        AppContainer::with_dependencies(cfg, repo, store, codec, stt_engines, tts_engines, vad);
+    let app = AppContainer::with_dependencies(cfg, repo, codec, stt_engines, tts_engines, vad);
     (app, dir)
 }
 

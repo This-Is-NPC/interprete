@@ -1,7 +1,9 @@
-pub mod fs_voice_store;
+pub mod kokoro_g2p;
 pub mod model_cache;
 pub mod opus_codec;
 pub mod ort_runtime;
+pub mod parakeet_mel;
+pub mod pocket_tokenizer;
 pub mod stt_parakeet;
 pub mod tts_kokoro;
 pub mod tts_pocket;

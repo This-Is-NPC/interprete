@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "interprete",
     version,
-    about = "Standalone, CPU-first, real-time STT, TTS, and Voice Avatar service"
+    about = "Standalone, CPU-first, real-time STT and stateless TTS service"
 )]
 pub struct Cli {
     /// Path to TOML configuration file
@@ -44,10 +44,29 @@ pub enum Commands {
         action: ModelsAction,
     },
 
-    /// List, preview, or create voice avatar presets
+    /// List built-in base voices available across TTS engines (read-only)
     Voices {
         #[command(subcommand)]
         action: VoicesAction,
+    },
+
+    /// Synthesize text directly to an audio file (stateless)
+    Speak {
+        /// Text to synthesize
+        #[arg(long)]
+        text: String,
+
+        /// Base voice ID (e.g. `pm_alex`, `pf_dora`)
+        #[arg(long, default_value = "pm_alex")]
+        voice: String,
+
+        /// Output format (wav, pcm, opus)
+        #[arg(long, default_value = "wav")]
+        format: String,
+
+        /// Optional output file path
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 
     /// Inspect CPU features, ONNX Runtime availability, and installed models
@@ -73,38 +92,11 @@ pub enum ModelsAction {
 
 #[derive(Debug, Subcommand)]
 pub enum VoicesAction {
-    /// List factory and user voice presets
+    /// List built-in base voices (read-only)
     List {
         #[arg(long)]
         language: Option<String>,
         #[arg(long)]
-        tag: Option<String>,
-        #[arg(long)]
         json: bool,
-    },
-    /// Synthesize a short audition clip for a preset
-    Preview {
-        id: String,
-        #[arg(long)]
-        text: String,
-        #[arg(long, default_value = "wav")]
-        format: String,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
-    /// Create a user voice preset
-    Create {
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        name: String,
-        #[arg(long, default_value = "pt-BR")]
-        language: String,
-        #[arg(long, default_value = "kokoro")]
-        engine: String,
-        #[arg(long, default_value = "pm_alex:1.0")]
-        blend: String,
-        #[arg(long)]
-        reference_audio: Option<PathBuf>,
     },
 }

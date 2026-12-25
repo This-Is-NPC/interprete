@@ -7,12 +7,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::application::audio_service::AudioService;
 use crate::application::model_service::ModelService;
-use crate::application::voice_service::VoiceService;
 use crate::domain::audio::{
     OPUS_SAMPLE_RATE, RealtimeAudioFormat, STT_SAMPLE_RATE, SentenceChunker, f32_to_pcm16_le,
     pcm16_le_to_f32, resample_mono,
 };
+use crate::domain::error::DomainError;
 use crate::domain::realtime::{ClientEvent, ServerEvent, VadConfig};
+use crate::domain::voice::{VoiceInput, VoiceSpec};
 
 #[derive(Debug)]
 pub enum OutboundFrame {
@@ -22,23 +23,20 @@ pub enum OutboundFrame {
 
 pub struct RealtimeService {
     models: Arc<ModelService>,
-    voices: Arc<VoiceService>,
     audio: Arc<AudioService>,
-    default_voice: String,
+    default_voice: VoiceSpec,
     active_sessions: Arc<AtomicUsize>,
 }
 
 impl RealtimeService {
     pub fn new(
         models: Arc<ModelService>,
-        voices: Arc<VoiceService>,
         audio: Arc<AudioService>,
-        default_voice: String,
+        default_voice: VoiceSpec,
         active_sessions: Arc<AtomicUsize>,
     ) -> Self {
         Self {
             models,
-            voices,
             audio,
             default_voice,
             active_sessions,
@@ -49,14 +47,13 @@ impl RealtimeService {
         self.active_sessions.fetch_add(1, Ordering::Relaxed);
         RealtimeSession {
             models: Arc::clone(&self.models),
-            voices: Arc::clone(&self.voices),
             audio: Arc::clone(&self.audio),
             active_sessions: Arc::clone(&self.active_sessions),
             out_tx,
             started_at: Instant::now(),
             stt_model: self.audio.default_stt_model().to_string(),
             language: Some("pt-BR".to_string()),
-            voice_id: self.default_voice.clone(),
+            voice: self.default_voice.clone(),
             vad: VadConfig::default(),
             input_format: RealtimeAudioFormat::Pcm16,
             output_format: RealtimeAudioFormat::Pcm16,
@@ -80,14 +77,13 @@ struct ActiveUtterance {
 
 pub struct RealtimeSession {
     models: Arc<ModelService>,
-    voices: Arc<VoiceService>,
     audio: Arc<AudioService>,
     active_sessions: Arc<AtomicUsize>,
     out_tx: mpsc::Sender<OutboundFrame>,
     started_at: Instant,
     stt_model: String,
     language: Option<String>,
-    voice_id: String,
+    voice: VoiceSpec,
     vad: VadConfig,
     input_format: RealtimeAudioFormat,
     output_format: RealtimeAudioFormat,
@@ -125,7 +121,13 @@ impl RealtimeSession {
                     self.language = language;
                 }
                 if let Some(v) = voice {
-                    self.voice_id = v;
+                    let spec = v.into_spec();
+                    if let Err(err) = spec.validate() {
+                        self.send_error(err.code(), err.to_string(), err.recoverable())
+                            .await;
+                        return;
+                    }
+                    self.voice = spec;
                 }
                 self.vad = vad;
                 self.input_format = input_format;
@@ -136,7 +138,7 @@ impl RealtimeSession {
                     .send(OutboundFrame::Json(ServerEvent::SessionReady {
                         input_format: self.input_format,
                         output_format: self.output_format,
-                        voice: self.voice_id.clone(),
+                        voice_engine: self.voice.engine.as_str().to_string(),
                         stt_model: self.stt_model.clone(),
                         vad_enabled: self.vad.enabled,
                     }))
@@ -215,7 +217,6 @@ impl RealtimeSession {
             self.silence_started = None;
             if !self.in_speech {
                 self.in_speech = true;
-                // Trigger barge-in if agent is currently speaking.
                 if self.active_utterance.is_some() {
                     self.handle_tts_cancel(None).await;
                 }
@@ -276,18 +277,21 @@ impl RealtimeSession {
         &mut self,
         utterance_id: String,
         text: String,
-        voice_override: Option<String>,
+        voice_override: Option<VoiceInput>,
         speed_override: Option<f32>,
         flush: bool,
     ) {
-        let voice_id = voice_override.unwrap_or_else(|| self.voice_id.clone());
-        let preset = match self.voices.get(&voice_id).await {
-            Ok(p) => p,
-            Err(err) => {
-                self.send_error(err.code(), err.to_string(), err.recoverable())
-                    .await;
-                return;
+        let voice = match voice_override {
+            Some(v) => {
+                let spec = v.into_spec();
+                if let Err(err) = spec.validate() {
+                    self.send_error(err.code(), err.to_string(), err.recoverable())
+                        .await;
+                    return;
+                }
+                spec
             }
+            None => self.voice.clone(),
         };
 
         self.begin_utterance_if_needed(&utterance_id).await;
@@ -309,7 +313,7 @@ impl RealtimeSession {
             let synth_res = tokio::select! {
                 () = cancel.cancelled() => return,
                 res = self.audio.synthesize_sentence_pcm(
-                    &preset,
+                    &voice,
                     &sentence,
                     speed_override,
                     self.language.as_deref(),
@@ -416,11 +420,10 @@ impl RealtimeSession {
         &self,
         samples: &[f32],
         sr: u32,
-    ) -> Result<Vec<Vec<u8>>, crate::domain::error::DomainError> {
+    ) -> Result<Vec<Vec<u8>>, DomainError> {
         match self.output_format {
             RealtimeAudioFormat::Pcm16 => {
                 let bytes = f32_to_pcm16_le(samples);
-                // Stream in ~40ms chunks (960 samples * 2 bytes = 1920 bytes at 24kHz) for fast barge-in.
                 Ok(bytes.chunks(1920).map(<[u8]>::to_vec).collect())
             }
             RealtimeAudioFormat::Opus => {

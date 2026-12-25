@@ -33,7 +33,7 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
         json!({
             "type": "session.configure",
             "language": "pt-BR",
-            "voice": "tactical_mentor_br",
+            "voice": "pm_alex",
             "vad": { "enabled": true, "threshold": 0.5, "silence_ms": 20 },
             "input_format": "pcm16",
             "output_format": "pcm16"
@@ -127,15 +127,28 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
 }
 
 #[tokio::test]
-async fn realtime_ws_opus_full_duplex_and_fast_barge_in() {
-    let (url, _dir) = spawn_ws_server(0).await;
+#[allow(clippy::too_many_lines)]
+async fn realtime_ws_opus_full_duplex_with_inline_blend_and_fast_barge_in() {
+    let (url, dir) = spawn_ws_server(0).await;
     let (mut ws, _) = connect_async(&url).await.expect("connect WS");
 
+    // Configure session with an inline blended VoiceSpec + codec_tactical FX in Opus mode
     ws.send(Message::Text(
         json!({
             "type": "session.configure",
             "language": "pt-BR",
-            "voice": "codec_ops_br",
+            "voice": {
+                "engine": "kokoro",
+                "blend": {
+                    "method": "slerp",
+                    "components": [
+                        { "voice": "pm_alex", "weight": 0.65 },
+                        { "voice": "pf_dora", "weight": 0.35 }
+                    ]
+                },
+                "prosody": { "speed": 1.05, "gain_db": 0.0 },
+                "fx": { "profile": "codec_tactical" }
+            },
             "vad": { "enabled": false },
             "input_format": "opus",
             "output_format": "opus"
@@ -145,7 +158,16 @@ async fn realtime_ws_opus_full_duplex_and_fast_barge_in() {
     ))
     .await
     .unwrap();
-    let _ = ws.next().await.unwrap().unwrap();
+    let ready_msg = ws.next().await.unwrap().unwrap();
+    let ready: ServerEvent = serde_json::from_str(ready_msg.to_text().unwrap()).unwrap();
+    assert!(matches!(
+        ready,
+        ServerEvent::SessionReady {
+            ref voice_engine,
+            vad_enabled: false,
+            ..
+        } if voice_engine == "kokoro"
+    ));
 
     // Send real Opus packets + push-to-talk stt.commit
     let codec = LibOpusCodec::new();
@@ -236,4 +258,5 @@ async fn realtime_ws_opus_full_duplex_and_fast_barge_in() {
         cancel_elapsed < Duration::from_millis(50),
         "barge-in cancel took {cancel_elapsed:?} (must be < 50ms)"
     );
+    assert!(!dir.path().join("voices").exists());
 }
