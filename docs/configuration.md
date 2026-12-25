@@ -27,7 +27,7 @@ Intérprete loads configuration in order of precedence: CLI flags > environment 
 | Key | Env Variable | Default | Description |
 | --- | --- | --- | --- |
 | `defaults.stt_model` | *(TOML only)* | `parakeet-tdt-0.6b-v3-int8` | Default STT model ID. |
-| `defaults.tts_voice` | *(TOML only)* | `pm_alex` | Default base voice ID for `WS /v1/realtime` sessions when `voice` is omitted. |
+| `defaults.tts_voice` | *(TOML only)* | `M1` | Default base voice ID (Supertonic 2 `pt-BR`) for `WS /v1/realtime` sessions and `interprete speak` when `voice` is omitted. |
 | `defaults.vad_model` | *(TOML only)* | `silero-vad` | Default VAD model ID. |
 
 ## CLI Reference

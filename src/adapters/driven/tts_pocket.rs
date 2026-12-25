@@ -1,16 +1,17 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use ndarray::{Array1, Array2, Array3, ArrayD, Ix3};
+use ndarray::{Array1, Array2, Array3, ArrayD, Axis, Ix3, concatenate};
 use ort::session::{Session, SessionInputValue};
 use ort::value::{DynValue, Outlet, Tensor, TensorElementType, TensorRef, ValueType};
 use rand::Rng;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::adapters::driven::ort_runtime::OrtRuntime;
@@ -30,16 +31,33 @@ pub const MAX_REFERENCE_AUDIO_SECS: f32 = 30.0;
 const DEFAULT_MAX_SPEAKER_CACHE_ENTRIES: usize = 32;
 const DEFAULT_LATENT_DIM: usize = 32;
 const DEFAULT_EMBED_DIM: usize = 1024;
+const DEFAULT_BOS_BEFORE_VOICE_FILE: &str = "bos_before_voice.npy";
 const FLOW_MATCHING_STEPS: usize = 8;
 const FLOW_TEMPERATURE: f32 = 0.7;
 const EOS_LOGIT_THRESHOLD: f32 = -4.0;
-const FRAMES_AFTER_EOS: usize = 2;
+const DEFAULT_FRAMES_AFTER_EOS: usize = 2;
 const MIN_GENERATION_FRAMES: usize = 2;
 const MAX_GENERATION_FRAMES: usize = 1_500;
 const MIMI_DECODE_CHUNK_FRAMES: usize = 12;
 const INTER_CHUNK_SILENCE_SAMPLES: usize = 2_880;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct PocketBundleConfig {
+    #[serde(default)]
+    insert_bos_before_voice: bool,
+    #[serde(default)]
+    bos_before_voice_file: Option<String>,
+    #[serde(default)]
+    model_recommended_frames_after_eos: Option<usize>,
+    #[serde(default)]
+    max_token_per_chunk: Option<usize>,
+    #[serde(default)]
+    language: Option<String>,
+}
+
 struct PocketLoaded {
+    bundle: PocketBundleConfig,
+    bos_before_voice: Option<Array3<f32>>,
     tokenizer: PocketTokenizer,
     mimi_encoder: Session,
     text_conditioner: Session,
@@ -172,31 +190,37 @@ impl TtsEngine for PocketTtsEngine {
             .filter(|v| v.engine == TtsEngineKind::PocketTts)
             .collect();
 
+        let bundle = load_bundle_config(&self.model_dir).unwrap_or_default();
+        let default_language = infer_bundle_language(&self.model_dir, &bundle);
         let voices_dir = self.model_dir.join("voices");
-        if let Ok(entries) = std::fs::read_dir(&voices_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let is_voice_asset = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("bin")
-                    });
-                if !is_voice_asset {
-                    continue;
-                }
-                if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && is_safe_voice_id(stem)
-                    && !voices.iter().any(|v| v.id.eq_ignore_ascii_case(stem))
-                {
-                    voices.push(BaseVoiceInfo {
-                        id: stem.to_string(),
-                        engine: TtsEngineKind::PocketTts,
-                        language: "en-US".into(),
-                    });
+
+        for dir in [self.model_dir.as_path(), voices_dir.as_path()] {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let is_voice_asset =
+                        path.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("bin")
+                            });
+                    if !is_voice_asset {
+                        continue;
+                    }
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                        && is_safe_voice_id(stem)
+                        && !voices.iter().any(|v| v.id.eq_ignore_ascii_case(stem))
+                    {
+                        voices.push(BaseVoiceInfo {
+                            id: stem.to_string(),
+                            engine: TtsEngineKind::PocketTts,
+                            language: infer_discovered_voice_language(stem, default_language)
+                                .to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -274,27 +298,40 @@ fn run_synthesis_blocking(
     let flow_main_plan = inspect_flow_lm_main(&loaded.flow_lm_main)?;
     let flow_net_plan = inspect_flow_lm_flow(&loaded.flow_lm_flow)?;
 
-    let speaker_prompt = compute_or_get_speaker_prompt(
+    let raw_speaker_prompt = compute_or_get_speaker_prompt(
         &mut loaded.mimi_encoder,
         speaker_cache,
         voice_source,
         flow_main_plan.embed_dim,
     )?;
+    let speaker_prompt = if let Some(bos) = &loaded.bos_before_voice {
+        prepend_bos_to_speaker_embeddings(bos, &raw_speaker_prompt)?
+    } else {
+        raw_speaker_prompt
+    };
 
+    let max_tokens_per_chunk = loaded.bundle.max_token_per_chunk.filter(|&n| n > 0);
     let text_chunks = chunk_text(text);
+    let mut token_chunks = Vec::with_capacity(text_chunks.len());
+    for chunk in &text_chunks {
+        token_chunks.extend(encode_chunk_bounded(
+            &loaded.tokenizer,
+            chunk,
+            max_tokens_per_chunk,
+        ));
+    }
+
     let mut pcm = Vec::new();
     let mut rng = rand::rng();
 
-    for (chunk_idx, chunk) in text_chunks.iter().enumerate() {
-        let token_ids = loaded.tokenizer.encode(chunk);
+    for (chunk_idx, token_ids) in token_chunks.iter().enumerate() {
         if token_ids.is_empty() {
             continue;
         }
 
-        let text_embeddings = run_text_conditioner(&mut loaded.text_conditioner, &token_ids)?;
+        let text_embeddings = run_text_conditioner(&mut loaded.text_conditioner, token_ids)?;
         let latents = generate_latent_frames(
-            &mut loaded.flow_lm_main,
-            &mut loaded.flow_lm_flow,
+            loaded,
             &flow_main_plan,
             &flow_net_plan,
             &speaker_prompt,
@@ -344,6 +381,8 @@ fn load_pocket_sessions(
     model_dir: &Path,
     runtime: &OrtRuntime,
 ) -> Result<PocketLoaded, DomainError> {
+    let bundle = load_bundle_config(model_dir)?;
+    let bos_before_voice = load_bos_before_voice(model_dir, &bundle)?;
     let tokenizer = PocketTokenizer::from_file(&model_dir.join("tokenizer.model"))?;
     let mimi_encoder = runtime.load_session(&model_dir.join("mimi_encoder.onnx"))?;
     let text_conditioner = runtime.load_session(&model_dir.join("text_conditioner.onnx"))?;
@@ -352,6 +391,8 @@ fn load_pocket_sessions(
     let mimi_decoder = runtime.load_session(&model_dir.join("mimi_decoder.onnx"))?;
 
     Ok(PocketLoaded {
+        bundle,
+        bos_before_voice,
         tokenizer,
         mimi_encoder,
         text_conditioner,
@@ -359,6 +400,338 @@ fn load_pocket_sessions(
         flow_lm_flow,
         mimi_decoder,
     })
+}
+
+fn load_bundle_config(model_dir: &Path) -> Result<PocketBundleConfig, DomainError> {
+    let path = model_dir.join("bundle.json");
+    if !path.is_file() {
+        return Ok(PocketBundleConfig::default());
+    }
+    let bytes = std::fs::read(&path).map_err(|err| {
+        DomainError::Internal(format!(
+            "failed to read pocket_tts bundle config {}: {err}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        DomainError::Integrity(format!(
+            "invalid pocket_tts bundle config {}: {err}",
+            path.display()
+        ))
+    })
+}
+
+fn load_bos_before_voice(
+    model_dir: &Path,
+    bundle: &PocketBundleConfig,
+) -> Result<Option<Array3<f32>>, DomainError> {
+    if !bundle.insert_bos_before_voice {
+        return Ok(None);
+    }
+
+    let rel_file = bundle
+        .bos_before_voice_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_BOS_BEFORE_VOICE_FILE);
+    let rel_path = Path::new(rel_file);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(DomainError::Integrity(format!(
+            "invalid bos_before_voice_file path in bundle.json: '{rel_file}'"
+        )));
+    }
+
+    let full_path = model_dir.join(rel_path);
+    if !full_path.is_file() {
+        return Err(DomainError::ModelNotInstalled(format!(
+            "missing pocket_tts BOS conditioning tensor: {}",
+            full_path.display()
+        )));
+    }
+
+    let bytes = std::fs::read(&full_path).map_err(|err| {
+        DomainError::Internal(format!(
+            "failed to read pocket_tts BOS tensor {}: {err}",
+            full_path.display()
+        ))
+    })?;
+    parse_bos_npy_f32(&bytes).map(Some)
+}
+
+/// Parses a `NumPy` `.npy` (v1.0/v2.0/v3.0) `float32` tensor of shape `[1, 1, D]`, `[1, T, D]`,
+/// `[1, D]`, `[T, D]`, or `[D]` into a `[1, T, D]` tensor without `unsafe`.
+fn parse_bos_npy_f32(bytes: &[u8]) -> Result<Array3<f32>, DomainError> {
+    const MAGIC: &[u8; 6] = b"\x93NUMPY";
+
+    if bytes.len() < 10 || &bytes[..6] != MAGIC {
+        return Err(DomainError::Integrity("invalid NPY magic header".into()));
+    }
+
+    let major = bytes[6];
+    let (header_start, header_len) = match major {
+        1 => {
+            let len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            (10_usize, len)
+        }
+        2 | 3 => {
+            if bytes.len() < 12 {
+                return Err(DomainError::Integrity(
+                    "truncated NPY v2 header length".into(),
+                ));
+            }
+            let len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            (12_usize, len)
+        }
+        other => {
+            return Err(DomainError::Integrity(format!(
+                "unsupported NPY format version {other}"
+            )));
+        }
+    };
+
+    let data_start = header_start
+        .checked_add(header_len)
+        .ok_or_else(|| DomainError::Integrity("NPY header length overflow".into()))?;
+    if bytes.len() < data_start {
+        return Err(DomainError::Integrity(
+            "NPY header extends beyond buffer".into(),
+        ));
+    }
+
+    let header = std::str::from_utf8(&bytes[header_start..data_start])
+        .map_err(|err| DomainError::Integrity(format!("NPY header is not valid UTF-8: {err}")))?;
+
+    let descr = parse_npy_string_field(header, "descr")?;
+    let little_endian = match descr.as_str() {
+        "<f4" | "=f4" | "f4" => true,
+        ">f4" => false,
+        other => {
+            return Err(DomainError::Integrity(format!(
+                "unsupported NPY dtype '{other}', expected float32 (<f4)"
+            )));
+        }
+    };
+
+    let fortran_order = parse_npy_bool_field(header, "fortran_order")?;
+    let shape = parse_npy_shape(header)?;
+    if fortran_order && shape.iter().filter(|&&d| d > 1).count() > 1 {
+        return Err(DomainError::Integrity(
+            "Fortran-ordered multi-dimensional NPY arrays are not supported".into(),
+        ));
+    }
+
+    let (frames, dim) = match shape.as_slice() {
+        [1, frames, dim] | [frames, dim] if *frames > 0 && *dim > 0 => (*frames, *dim),
+        [dim] if *dim > 0 => (1, *dim),
+        _ => {
+            return Err(DomainError::Integrity(format!(
+                "unexpected bos_before_voice NPY shape {shape:?}, expected [1, 1, D] or [1, D]"
+            )));
+        }
+    };
+
+    let expected_elems = frames
+        .checked_mul(dim)
+        .ok_or_else(|| DomainError::Integrity("NPY element count overflow".into()))?;
+    let expected_bytes = expected_elems
+        .checked_mul(4)
+        .ok_or_else(|| DomainError::Integrity("NPY byte length overflow".into()))?;
+
+    let payload = &bytes[data_start..];
+    if payload.len() != expected_bytes {
+        return Err(DomainError::Integrity(format!(
+            "NPY payload size mismatch: expected {expected_bytes} bytes, got {}",
+            payload.len()
+        )));
+    }
+
+    let mut floats = Vec::with_capacity(expected_elems);
+    for &raw in payload.as_chunks::<4>().0 {
+        let val = if little_endian {
+            f32::from_le_bytes(raw)
+        } else {
+            f32::from_be_bytes(raw)
+        };
+        floats.push(val);
+    }
+
+    Array3::from_shape_vec((1, frames, dim), floats)
+        .map_err(|err| DomainError::Integrity(format!("NPY tensor reshape failed: {err}")))
+}
+
+fn find_npy_key<'a>(header: &'a str, key: &str) -> Result<&'a str, DomainError> {
+    let single = format!("'{key}'");
+    let double = format!("\"{key}\"");
+    let pos = header
+        .find(&single)
+        .map(|i| i + single.len())
+        .or_else(|| header.find(&double).map(|i| i + double.len()))
+        .ok_or_else(|| DomainError::Integrity(format!("NPY header missing '{key}' field")))?;
+    let rest = header[pos..].trim_start();
+    rest.strip_prefix(':')
+        .map(str::trim_start)
+        .ok_or_else(|| DomainError::Integrity(format!("NPY header malformed around '{key}'")))
+}
+
+fn parse_npy_string_field(header: &str, key: &str) -> Result<String, DomainError> {
+    let rest = find_npy_key(header, key)?;
+    let quote = rest
+        .chars()
+        .next()
+        .filter(|&c| c == '\'' || c == '"')
+        .ok_or_else(|| DomainError::Integrity(format!("NPY field '{key}' is not a string")))?;
+    let after_open = &rest[quote.len_utf8()..];
+    let end = after_open
+        .find(quote)
+        .ok_or_else(|| DomainError::Integrity(format!("unterminated NPY string for '{key}'")))?;
+    Ok(after_open[..end].to_string())
+}
+
+fn parse_npy_bool_field(header: &str, key: &str) -> Result<bool, DomainError> {
+    let rest = find_npy_key(header, key)?;
+    if rest.starts_with("False") {
+        Ok(false)
+    } else if rest.starts_with("True") {
+        Ok(true)
+    } else {
+        Err(DomainError::Integrity(format!(
+            "invalid boolean value for NPY field '{key}'"
+        )))
+    }
+}
+
+fn parse_npy_shape(header: &str) -> Result<Vec<usize>, DomainError> {
+    let rest = find_npy_key(header, "shape")?;
+    let after_open = rest
+        .strip_prefix('(')
+        .ok_or_else(|| DomainError::Integrity("NPY shape missing opening '('".into()))?;
+    let close = after_open
+        .find(')')
+        .ok_or_else(|| DomainError::Integrity("NPY shape missing closing ')'".into()))?;
+    let inner = after_open[..close].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut dims = Vec::new();
+    for part in inner.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let dim = token.parse::<usize>().map_err(|err| {
+            DomainError::Integrity(format!("invalid NPY shape dimension '{token}': {err}"))
+        })?;
+        dims.push(dim);
+    }
+    Ok(dims)
+}
+
+fn prepend_bos_to_speaker_embeddings(
+    bos: &Array3<f32>,
+    speaker_embeddings: &Array3<f32>,
+) -> Result<Array3<f32>, DomainError> {
+    let bos_shape = bos.shape();
+    let spk_shape = speaker_embeddings.shape();
+    if bos_shape[0] != spk_shape[0] || bos_shape[2] != spk_shape[2] {
+        return Err(DomainError::Integrity(format!(
+            "bos_before_voice shape {bos_shape:?} is incompatible with speaker embeddings shape {spk_shape:?}"
+        )));
+    }
+    concatenate(Axis(1), &[bos.view(), speaker_embeddings.view()])
+        .map(|arr| arr.as_standard_layout().into_owned())
+        .map_err(|err| {
+            DomainError::Internal(format!(
+                "failed to prepend bos_before_voice to speaker embeddings: {err}"
+            ))
+        })
+}
+
+fn encode_chunk_bounded(
+    tokenizer: &PocketTokenizer,
+    chunk: &str,
+    max_tokens: Option<usize>,
+) -> Vec<Vec<i64>> {
+    let full_tokens = tokenizer.encode(chunk);
+    if full_tokens.is_empty() {
+        return Vec::new();
+    }
+    let Some(limit) = max_tokens.filter(|&n| n > 0) else {
+        return vec![full_tokens];
+    };
+    if full_tokens.len() <= limit {
+        return vec![full_tokens];
+    }
+
+    let mut out = Vec::new();
+    let mut current_text = String::new();
+    let mut current_tokens: Vec<i64> = Vec::new();
+
+    for word in chunk.split_whitespace() {
+        let candidate_text = if current_text.is_empty() {
+            word.to_string()
+        } else {
+            format!("{current_text} {word}")
+        };
+        let candidate_tokens = tokenizer.encode(&candidate_text);
+        if candidate_tokens.len() <= limit {
+            current_text = candidate_text;
+            current_tokens = candidate_tokens;
+            continue;
+        }
+
+        if !current_tokens.is_empty() {
+            out.push(std::mem::take(&mut current_tokens));
+            current_text.clear();
+        }
+
+        let word_tokens = tokenizer.encode(word);
+        if word_tokens.len() <= limit {
+            current_text.push_str(word);
+            current_tokens = word_tokens;
+        } else {
+            for slice in word_tokens.chunks(limit) {
+                if !slice.is_empty() {
+                    out.push(slice.to_vec());
+                }
+            }
+        }
+    }
+
+    if !current_tokens.is_empty() {
+        out.push(current_tokens);
+    }
+    out
+}
+
+fn infer_bundle_language(model_dir: &Path, bundle: &PocketBundleConfig) -> &'static str {
+    if let Some(lang) = bundle.language.as_deref() {
+        let lower = lang.trim().to_ascii_lowercase();
+        if lower.starts_with("pt") {
+            return "pt-BR";
+        }
+        if lower.starts_with("en") {
+            return "en-US";
+        }
+    }
+    if bundle.insert_bos_before_voice || model_dir.join("default_pt.wav").is_file() {
+        "pt-BR"
+    } else {
+        "en-US"
+    }
+}
+
+fn infer_discovered_voice_language(stem: &str, bundle_default: &'static str) -> &'static str {
+    let lower = stem.to_ascii_lowercase();
+    if lower.ends_with("_pt") || lower.ends_with("_pt_br") || lower.starts_with("pt_") {
+        "pt-BR"
+    } else {
+        bundle_default
+    }
 }
 
 fn is_safe_voice_id(voice_id: &str) -> bool {
@@ -430,8 +803,8 @@ fn resolve_voice_source(
     };
 
     let wav_candidates = [
-        model_dir.join("voices").join(format!("{voice_id}.wav")),
         model_dir.join(format!("{voice_id}.wav")),
+        model_dir.join("voices").join(format!("{voice_id}.wav")),
     ];
     for candidate in &wav_candidates {
         if candidate.is_file() {
@@ -457,8 +830,8 @@ fn resolve_voice_source(
     }
 
     let bin_candidates = [
-        model_dir.join("voices").join(format!("{voice_id}.bin")),
         model_dir.join(format!("{voice_id}.bin")),
+        model_dir.join("voices").join(format!("{voice_id}.bin")),
     ];
     for candidate in &bin_candidates {
         if candidate.is_file() {
@@ -474,7 +847,7 @@ fn resolve_voice_source(
     }
 
     Err(DomainError::NotFound(format!(
-        "pocket_tts base voice '{voice_id}' not found in model directory; supply inline 'reference_audio_b64' for zero-shot cloning"
+        "pocket_tts base voice '{voice_id}' not found in model directory; supply 'default_pt' or inline 'reference_audio_b64' for zero-shot cloning"
     )))
 }
 
@@ -1038,23 +1411,27 @@ fn zero_tensor_for_outlet(outlet: &Outlet) -> Result<DynValue, DomainError> {
 }
 
 fn generate_latent_frames(
-    flow_lm_main: &mut Session,
-    flow_lm_flow: &mut Session,
+    loaded: &mut PocketLoaded,
     main_plan: &FlowLmMainPlan,
     flow_plan: &FlowLmFlowPlan,
     speaker_prompt: &Array3<f32>,
     text_embeddings: &Array3<f32>,
     rng: &mut impl Rng,
 ) -> Result<Vec<Vec<f32>>, DomainError> {
-    let mut states = allocate_initial_states(flow_lm_main, &main_plan.state_slots)?;
+    let frames_after_eos = loaded
+        .bundle
+        .model_recommended_frames_after_eos
+        .unwrap_or(DEFAULT_FRAMES_AFTER_EOS);
+    let mut states = allocate_initial_states(&loaded.flow_lm_main, &main_plan.state_slots)?;
 
     let empty_seq = Array3::<f32>::zeros((1, 0, main_plan.latent_dim));
     let empty_text = Array3::<f32>::zeros((1, 0, main_plan.embed_dim));
 
-    // Step 1: Prefill FlowLM KV-cache with Mimi speaker conditioning latents.
+    // Step 1: Prefill FlowLM KV-cache with Mimi speaker conditioning latents
+    // (including prepended bos_before_voice when configured by bundle.json).
     if speaker_prompt.shape()[1] > 0 {
         let _ = run_flow_lm_step(
-            flow_lm_main,
+            &mut loaded.flow_lm_main,
             main_plan,
             &mut states,
             &empty_seq,
@@ -1065,7 +1442,7 @@ fn generate_latent_frames(
     // Step 2: Prefill FlowLM KV-cache with text token embeddings.
     if text_embeddings.shape()[1] > 0 {
         let _ = run_flow_lm_step(
-            flow_lm_main,
+            &mut loaded.flow_lm_main,
             main_plan,
             &mut states,
             &empty_seq,
@@ -1074,10 +1451,10 @@ fn generate_latent_frames(
     }
 
     let text_tokens = text_embeddings.shape()[1];
-    let max_frames = (text_tokens.saturating_mul(8) + 48).clamp(
-        MIN_GENERATION_FRAMES + FRAMES_AFTER_EOS,
-        MAX_GENERATION_FRAMES,
-    );
+    let min_frames = MIN_GENERATION_FRAMES
+        .saturating_add(frames_after_eos)
+        .min(MAX_GENERATION_FRAMES);
+    let max_frames = (text_tokens.saturating_mul(8) + 48).clamp(min_frames, MAX_GENERATION_FRAMES);
 
     // Kyutai Pocket TTS uses NaN as the BOS sentinel frame on the first generation step.
     let mut current_seq = Array3::<f32>::from_elem((1, 1, main_plan.latent_dim), f32::NAN);
@@ -1086,7 +1463,7 @@ fn generate_latent_frames(
 
     for step in 0..max_frames {
         let (conditioning, eos_logit) = run_flow_lm_step(
-            flow_lm_main,
+            &mut loaded.flow_lm_main,
             main_plan,
             &mut states,
             &current_seq,
@@ -1102,13 +1479,13 @@ fn generate_latent_frames(
         }
 
         if let Some(detected_at) = eos_step
-            && step >= detected_at + FRAMES_AFTER_EOS
+            && step >= detected_at.saturating_add(frames_after_eos)
         {
             break;
         }
 
         let next_latent = run_flow_matching_euler(
-            flow_lm_flow,
+            &mut loaded.flow_lm_flow,
             flow_plan,
             &conditioning,
             main_plan.latent_dim,
@@ -1586,13 +1963,47 @@ mod tests {
     use crate::domain::audio::encode_wav_pcm16;
     use crate::domain::voice::{FxConfig, ProsodyConfig};
 
-    fn make_sine_wav_b64(duration_secs: f32, sample_rate: u32) -> String {
+    fn make_sine_wav_bytes(duration_secs: f32, sample_rate: u32) -> Vec<u8> {
         let num_samples = (duration_secs * sample_rate as f32).round() as usize;
         let samples: Vec<f32> = (0..num_samples)
             .map(|i| (2.0 * PI * 220.0 * i as f32 / sample_rate as f32).sin() * 0.4)
             .collect();
-        let wav = encode_wav_pcm16(&samples, sample_rate).unwrap();
-        BASE64_STANDARD.encode(wav)
+        encode_wav_pcm16(&samples, sample_rate).unwrap()
+    }
+
+    fn make_sine_wav_b64(duration_secs: f32, sample_rate: u32) -> String {
+        BASE64_STANDARD.encode(make_sine_wav_bytes(duration_secs, sample_rate))
+    }
+
+    fn build_npy_v1_f32(shape: &[usize], values: &[f32]) -> Vec<u8> {
+        let shape_str = match shape {
+            [d] => format!("({d},)"),
+            dims => {
+                let joined = dims
+                    .iter()
+                    .map(usize::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({joined})")
+            }
+        };
+        let mut header =
+            format!("{{'descr': '<f4', 'fortran_order': False, 'shape': {shape_str}, }}");
+        while !(10 + header.len() + 1).is_multiple_of(64) {
+            header.push(' ');
+        }
+        header.push('\n');
+
+        let mut out = Vec::with_capacity(10 + header.len() + values.len() * 4);
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(1);
+        out.push(0);
+        out.extend_from_slice(&(header.len() as u16).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     }
 
     #[test]
@@ -1671,9 +2082,13 @@ mod tests {
         let runtime = OrtRuntime::new(1, None);
         let engine = PocketTtsEngine::new(tmp.path().to_path_buf(), runtime);
 
-        // Built-in base voice metadata includes "alba".
+        // Built-in base voice metadata includes "default_pt" (pt-BR).
         let voices = engine.list_base_voices();
-        assert!(voices.iter().any(|v| v.id == "alba"));
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "default_pt" && v.language == "pt-BR")
+        );
 
         // Valid inline reference audio proceeds to model load and reports ModelNotInstalled
         // without creating any files inside model_dir.
@@ -1720,5 +2135,155 @@ mod tests {
         assert!(slower.len() > samples.len());
         assert!(faster.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         assert!(slower.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn bundle_json_and_bos_before_voice_npy_parsing() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Missing bundle.json falls back cleanly to defaults without loading BOS.
+        let default_bundle = load_bundle_config(tmp.path()).unwrap();
+        assert!(!default_bundle.insert_bos_before_voice);
+        assert!(
+            load_bos_before_voice(tmp.path(), &default_bundle)
+                .unwrap()
+                .is_none()
+        );
+
+        let bundle_json = r#"{
+            "insert_bos_before_voice": true,
+            "bos_before_voice_file": "bos_before_voice.npy",
+            "model_recommended_frames_after_eos": 3,
+            "max_token_per_chunk": 50,
+            "extra_ignored_field": "ok"
+        }"#;
+        std::fs::write(tmp.path().join("bundle.json"), bundle_json).unwrap();
+
+        let bos_values = [0.25_f32, -0.5, 1.0, 2.5];
+        let npy_3d = build_npy_v1_f32(&[1, 1, 4], &bos_values);
+        std::fs::write(tmp.path().join("bos_before_voice.npy"), &npy_3d).unwrap();
+
+        let bundle = load_bundle_config(tmp.path()).unwrap();
+        assert!(bundle.insert_bos_before_voice);
+        assert_eq!(
+            bundle.bos_before_voice_file.as_deref(),
+            Some("bos_before_voice.npy")
+        );
+        assert_eq!(bundle.model_recommended_frames_after_eos, Some(3));
+        assert_eq!(bundle.max_token_per_chunk, Some(50));
+
+        let bos = load_bos_before_voice(tmp.path(), &bundle)
+            .unwrap()
+            .expect("BOS tensor should load when insert_bos_before_voice is true");
+        assert_eq!(bos.shape(), &[1, 1, 4]);
+        for (i, &expected) in bos_values.iter().enumerate() {
+            assert!((bos[[0, 0, i]] - expected).abs() < f32::EPSILON);
+        }
+
+        // 2D shape [1, 4] reshapes cleanly to [1, 1, 4].
+        let npy_2d = build_npy_v1_f32(&[1, 4], &bos_values);
+        let bos_2d = parse_bos_npy_f32(&npy_2d).unwrap();
+        assert_eq!(bos_2d.shape(), &[1, 1, 4]);
+        assert_eq!(bos_2d, bos);
+
+        // Path traversal inside bundle.json bos_before_voice_file is rejected.
+        let bad_bundle = PocketBundleConfig {
+            insert_bos_before_voice: true,
+            bos_before_voice_file: Some("../escape.npy".into()),
+            ..PocketBundleConfig::default()
+        };
+        assert!(matches!(
+            load_bos_before_voice(tmp.path(), &bad_bundle),
+            Err(DomainError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn prepend_bos_before_speaker_embeddings_concatenates_axis_1() {
+        let bos = Array3::from_shape_vec((1, 1, 4), vec![10.0, 20.0, 30.0, 40.0]).unwrap();
+        let speaker =
+            Array3::from_shape_vec((1, 2, 4), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+                .unwrap();
+
+        let combined = prepend_bos_to_speaker_embeddings(&bos, &speaker).unwrap();
+        assert_eq!(combined.shape(), &[1, 3, 4]);
+        assert_eq!(
+            combined.as_slice().unwrap(),
+            &[
+                10.0, 20.0, 30.0, 40.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+            ]
+        );
+
+        let mismatched = Array3::zeros((1, 2, 8));
+        assert!(matches!(
+            prepend_bos_to_speaker_embeddings(&bos, &mismatched),
+            Err(DomainError::Integrity(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_default_pt_wav_in_model_dir_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_bytes = make_sine_wav_bytes(1.5, 16_000);
+        let expected_sha: [u8; 32] = Sha256::digest(&wav_bytes).into();
+        std::fs::write(tmp.path().join("default_pt.wav"), &wav_bytes).unwrap();
+        std::fs::write(tmp.path().join("narrator_pt.wav"), &wav_bytes).unwrap();
+
+        let runtime = OrtRuntime::new(1, None);
+        let engine = PocketTtsEngine::new(tmp.path().to_path_buf(), runtime);
+        let voices = engine.list_base_voices();
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "default_pt" && v.language == "pt-BR")
+        );
+        assert!(
+            voices
+                .iter()
+                .any(|v| v.id == "narrator_pt" && v.language == "pt-BR")
+        );
+        assert_eq!(
+            voices.iter().filter(|v| v.id == "default_pt").count(),
+            1,
+            "default_pt should not be duplicated"
+        );
+
+        let spec = VoiceSpec {
+            engine: TtsEngineKind::PocketTts,
+            voice: Some("default_pt".into()),
+            blend: None,
+            reference_audio_b64: None,
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        };
+        let prepared = prepare_voice_input(&spec).unwrap();
+        let resolved = resolve_voice_source(tmp.path(), prepared).unwrap();
+        match resolved {
+            ResolvedVoiceSource::AudioPcm24k { sha256, samples } => {
+                assert_eq!(sha256, expected_sha);
+                assert!((samples.len() as i32 - 36_000).abs() <= 32);
+            }
+            ResolvedVoiceSource::PrecomputedLatents { .. } => {
+                panic!("expected AudioPcm24k for default_pt.wav");
+            }
+        }
+
+        // Resolving a built-in voice never writes cache or sidecar files to model_dir.
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+
+        // Missing voice ID fails with NotFound.
+        let missing = prepare_voice_input(&VoiceSpec {
+            engine: TtsEngineKind::PocketTts,
+            voice: Some("unknown_voice".into()),
+            blend: None,
+            reference_audio_b64: None,
+            prosody: ProsodyConfig::default(),
+            fx: FxConfig::default(),
+        })
+        .unwrap();
+        assert!(matches!(
+            resolve_voice_source(tmp.path(), missing),
+            Err(DomainError::NotFound(_))
+        ));
     }
 }

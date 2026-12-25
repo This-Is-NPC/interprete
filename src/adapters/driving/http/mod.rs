@@ -19,12 +19,14 @@ use tower_http::trace::TraceLayer;
 
 use crate::application::audio_service::AudioService;
 use crate::application::health_service::HealthService;
+use crate::application::model_service::ModelService;
 use crate::application::realtime_service::RealtimeService;
 use crate::domain::error::DomainError;
 
 #[derive(Clone)]
 pub struct HttpState {
     pub health: Arc<HealthService>,
+    pub models: Arc<ModelService>,
     pub audio: Arc<AudioService>,
     pub realtime: Arc<RealtimeService>,
     pub auth_token: Option<String>,
@@ -36,6 +38,7 @@ pub fn build_router(state: HttpState) -> Router {
         .route("/health", get(system::health))
         .route("/v1/capabilities", get(system::capabilities))
         .route("/v1/models", get(system::models))
+        .route("/v1/models/{id}/pull", post(system::pull_model))
         .route("/v1/voices", get(voices::list))
         .route("/v1/audio/transcriptions", post(audio::transcriptions))
         .route("/v1/audio/speech", post(audio::speech))

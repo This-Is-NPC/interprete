@@ -33,6 +33,7 @@ async fn playground_html_served_at_root() {
     let html = String::from_utf8(body_bytes(resp.into_body()).await).unwrap();
     assert!(html.contains("/v1/audio/speech"));
     assert!(html.contains("/v1/realtime"));
+    assert!(html.contains("/v1/models/"));
 }
 
 #[tokio::test]
@@ -85,6 +86,7 @@ async fn health_capabilities_and_bearer_auth() {
     assert_eq!(cap["realtime_formats"], json!(["pcm16", "opus"]));
 
     let models_resp = router
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/v1/models")
@@ -97,7 +99,21 @@ async fn health_capabilities_and_bearer_auth() {
     assert_eq!(models_resp.status(), StatusCode::OK);
     let models_json: Value =
         serde_json::from_slice(&body_bytes(models_resp.into_body()).await).unwrap();
-    assert!(models_json["data"].as_array().unwrap().len() >= 4);
+    assert!(models_json["data"].as_array().unwrap().len() >= 5);
+
+    // POST /v1/models/unknown/pull -> 404 Not Found
+    let pull_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/models/unknown/pull")
+                .header(header::AUTHORIZATION, "Bearer top-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pull_resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -120,30 +136,54 @@ async fn voices_endpoint_is_read_only_base_voice_catalog() {
     let list_json: Value =
         serde_json::from_slice(&body_bytes(list_resp.into_body()).await).unwrap();
     let voices = list_json["data"].as_array().unwrap();
-    assert!(voices.len() >= 3);
-    assert!(voices.iter().any(|v| v["id"] == "pm_alex"));
-
-    // Filter by engine=pocket_tts
-    let pocket_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/voices?engine=pocket_tts")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(pocket_resp.status(), StatusCode::OK);
-    let pocket_json: Value =
-        serde_json::from_slice(&body_bytes(pocket_resp.into_body()).await).unwrap();
     assert!(
-        pocket_json["data"]
-            .as_array()
-            .unwrap()
+        voices
             .iter()
-            .any(|v| v["id"] == "alba")
+            .any(|v| v["id"] == "M1" && v["engine"] == "supertonic")
     );
+    assert!(
+        voices
+            .iter()
+            .any(|v| v["id"] == "default_pt" && v["engine"] == "pocket_tts")
+    );
+    assert!(
+        voices
+            .iter()
+            .any(|v| v["id"] == "faber" && v["engine"] == "piper")
+    );
+    assert!(
+        voices
+            .iter()
+            .any(|v| v["id"] == "pm_alex" && v["engine"] == "kokoro")
+    );
+
+    // Filter by each TTS engine (supertonic, pocket_tts, piper, kokoro)
+    for (engine, expected_ids) in [
+        ("supertonic", &["M1", "F1"][..]),
+        ("pocket_tts", &["default_pt"][..]),
+        ("piper", &["faber", "cadu"][..]),
+        ("kokoro", &["pm_alex"][..]),
+    ] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/voices?engine={engine}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body_bytes(resp.into_body()).await).unwrap();
+        let data = body["data"].as_array().unwrap();
+        for expected in expected_ids {
+            assert!(
+                data.iter().any(|v| v["id"] == *expected),
+                "engine {engine} missing expected voice {expected}"
+            );
+        }
+    }
 
     // POST /v1/voices must be rejected (stateless service: 405 Method Not Allowed)
     let post_resp = router
@@ -167,8 +207,8 @@ async fn stateless_speech_synthesis_with_string_blend_and_reference_audio() {
     let (app, dir) = common::build_test_app(None, 0);
     let router = build_router(app.http_state());
 
-    // 1. Simple OpenAI-compatible string voice name ("pm_alex") -> WAV
-    let simple_resp = router
+    // 1. Default Supertonic 2 pt-BR base voice ("M1") -> WAV
+    let supertonic_resp = router
         .clone()
         .oneshot(
             Request::builder()
@@ -177,8 +217,8 @@ async fn stateless_speech_synthesis_with_string_blend_and_reference_audio() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "voice": "pm_alex",
-                        "input": "Missão pronta. Pode prosseguir.",
+                        "voice": "M1",
+                        "input": "Olá! Supertonic dois pronto em português brasileiro.",
                         "response_format": "wav"
                     })
                     .to_string(),
@@ -187,15 +227,43 @@ async fn stateless_speech_synthesis_with_string_blend_and_reference_audio() {
         )
         .await
         .unwrap();
-    assert_eq!(simple_resp.status(), StatusCode::OK);
+    assert_eq!(supertonic_resp.status(), StatusCode::OK);
     assert_eq!(
-        simple_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        supertonic_resp.headers().get(header::CONTENT_TYPE).unwrap(),
         "audio/wav"
     );
-    let wav_bytes = body_bytes(simple_resp.into_body()).await;
-    assert!(wav_bytes.starts_with(b"RIFF"));
+    let supertonic_wav = body_bytes(supertonic_resp.into_body()).await;
+    assert!(supertonic_wav.starts_with(b"RIFF"));
 
-    // 2. Inline blended VoiceSpec (SLERP + codec_tactical + Opus)
+    // 2. Piper pt-BR lightweight voice ("faber") -> WAV
+    let piper_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/audio/speech")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "voice": "faber",
+                        "input": "Piper ultraleve ativo.",
+                        "response_format": "wav"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(piper_resp.status(), StatusCode::OK);
+    assert_eq!(
+        piper_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "audio/wav"
+    );
+    let piper_wav = body_bytes(piper_resp.into_body()).await;
+    assert!(piper_wav.starts_with(b"RIFF"));
+
+    // 3. Inline Kokoro blended VoiceSpec (SLERP + codec_tactical + Opus)
     let blended_resp = router
         .clone()
         .oneshot(
@@ -234,7 +302,7 @@ async fn stateless_speech_synthesis_with_string_blend_and_reference_audio() {
     let ogg_bytes = body_bytes(blended_resp.into_body()).await;
     assert!(ogg_bytes.starts_with(b"OggS"));
 
-    // 3. Inline Pocket TTS VoiceSpec with base64-encoded WAV reference clip
+    // 4. Inline Pocket TTS VoiceSpec with base64-encoded WAV reference clip
     let ref_wav = encode_wav_pcm16(&common::sine_wave(16_000, 1.5, 0.3), 16_000).unwrap();
     let ref_b64 = BASE64.encode(&ref_wav);
     let pocket_resp = router

@@ -69,6 +69,7 @@ impl HealthService {
             engines: vec![
                 "parakeet_tdt",
                 "whisper",
+                "supertonic",
                 "kokoro",
                 "pocket_tts",
                 "piper",

@@ -6,5 +6,7 @@ pub mod parakeet_mel;
 pub mod pocket_tokenizer;
 pub mod stt_parakeet;
 pub mod tts_kokoro;
+pub mod tts_piper;
 pub mod tts_pocket;
+pub mod tts_supertonic;
 pub mod vad_silero;

@@ -56,8 +56,8 @@ pub enum Commands {
         #[arg(long)]
         text: String,
 
-        /// Base voice ID (e.g. `pm_alex`, `pf_dora`)
-        #[arg(long, default_value = "pm_alex")]
+        /// Base voice ID (e.g. `M1`, `F1`, `default_pt`, `faber`, `pm_alex`)
+        #[arg(long, default_value = "M1")]
         voice: String,
 
         /// Output format (wav, pcm, opus)

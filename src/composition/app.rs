@@ -8,7 +8,9 @@ use crate::adapters::driven::opus_codec::LibOpusCodec;
 use crate::adapters::driven::ort_runtime::OrtRuntime;
 use crate::adapters::driven::stt_parakeet::{PARAKEET_MODEL_ID, ParakeetSttEngine};
 use crate::adapters::driven::tts_kokoro::{KOKORO_MODEL_ID, KokoroTtsEngine};
+use crate::adapters::driven::tts_piper::{PIPER_MODEL_ID, PiperTtsEngine};
 use crate::adapters::driven::tts_pocket::{POCKET_TTS_MODEL_ID, PocketTtsEngine};
+use crate::adapters::driven::tts_supertonic::{SUPERTONIC_MODEL_ID, SupertonicTtsEngine};
 use crate::adapters::driven::vad_silero::{SILERO_VAD_MODEL_ID, SileroVadEngine};
 use crate::adapters::driving::http::HttpState;
 use crate::application::audio_service::AudioService;
@@ -49,6 +51,13 @@ impl AppContainer {
 
         let mut tts_engines: HashMap<TtsEngineKind, Arc<dyn TtsEngine>> = HashMap::new();
         tts_engines.insert(
+            TtsEngineKind::Supertonic,
+            Arc::new(SupertonicTtsEngine::new(
+                model_repo.model_dir(SUPERTONIC_MODEL_ID),
+                ort_runtime.clone(),
+            )),
+        );
+        tts_engines.insert(
             TtsEngineKind::Kokoro,
             Arc::new(KokoroTtsEngine::new(
                 model_repo.model_dir(KOKORO_MODEL_ID),
@@ -59,6 +68,13 @@ impl AppContainer {
             TtsEngineKind::PocketTts,
             Arc::new(PocketTtsEngine::new(
                 model_repo.model_dir(POCKET_TTS_MODEL_ID),
+                ort_runtime.clone(),
+            )),
+        );
+        tts_engines.insert(
+            TtsEngineKind::Piper,
+            Arc::new(PiperTtsEngine::new(
+                model_repo.model_dir(PIPER_MODEL_ID),
                 ort_runtime.clone(),
             )),
         );
@@ -125,6 +141,7 @@ impl AppContainer {
     pub fn http_state(&self) -> HttpState {
         HttpState {
             health: Arc::clone(&self.health),
+            models: Arc::clone(&self.models),
             audio: Arc::clone(&self.audio),
             realtime: Arc::clone(&self.realtime),
             auth_token: self.config.server.auth_token.clone(),

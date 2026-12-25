@@ -294,7 +294,7 @@ impl RealtimeSession {
             None => self.voice.clone(),
         };
 
-        self.begin_utterance_if_needed(&utterance_id).await;
+        self.begin_utterance_if_needed(&utterance_id, &voice).await;
 
         let mut sentences = self.tts_chunker.push(&text);
         if flush && let Some(rem) = self.tts_chunker.flush() {
@@ -333,7 +333,11 @@ impl RealtimeSession {
                 return;
             }
 
-            let frames = match self.encode_realtime_frames(&samples, sr) {
+            let target_sr = self
+                .active_utterance
+                .as_ref()
+                .map_or(sr, |active| active.sample_rate);
+            let frames = match self.encode_realtime_frames(&samples, sr, target_sr) {
                 Ok(f) => f,
                 Err(err) => {
                     self.send_error(err.code(), err.to_string(), err.recoverable())
@@ -346,8 +350,13 @@ impl RealtimeSession {
                 if active.ttfa_ms.is_none() {
                     active.ttfa_ms = Some(active.started_at.elapsed().as_millis() as u64);
                 }
-                active.audio_samples += samples.len();
-                active.sample_rate = sr;
+                let scaled_samples = if sr == active.sample_rate || sr == 0 {
+                    samples.len()
+                } else {
+                    ((samples.len() as u64) * u64::from(active.sample_rate) / u64::from(sr))
+                        as usize
+                };
+                active.audio_samples += scaled_samples;
             }
 
             for frame in frames {
@@ -365,7 +374,13 @@ impl RealtimeSession {
             }
         }
 
-        if flush && let Some(active) = self.active_utterance.take() {
+        if flush {
+            self.finish_utterance().await;
+        }
+    }
+
+    async fn finish_utterance(&mut self) {
+        if let Some(active) = self.active_utterance.take() {
             let elapsed = active.started_at.elapsed().as_secs_f32();
             let audio_secs = active.audio_samples as f32 / active.sample_rate.max(1) as f32;
             let rtf = if audio_secs > 0.0 {
@@ -384,7 +399,7 @@ impl RealtimeSession {
         }
     }
 
-    async fn begin_utterance_if_needed(&mut self, utterance_id: &str) {
+    async fn begin_utterance_if_needed(&mut self, utterance_id: &str, voice: &VoiceSpec) {
         let is_new = self
             .active_utterance
             .as_ref()
@@ -394,7 +409,7 @@ impl RealtimeSession {
         }
         self.tts_chunker = SentenceChunker::new(160);
         let sample_rate = match self.output_format {
-            RealtimeAudioFormat::Pcm16 => crate::domain::audio::TTS_SAMPLE_RATE,
+            RealtimeAudioFormat::Pcm16 => voice.engine.native_sample_rate(),
             RealtimeAudioFormat::Opus => OPUS_SAMPLE_RATE,
         };
         self.active_utterance = Some(ActiveUtterance {
@@ -420,11 +435,18 @@ impl RealtimeSession {
         &self,
         samples: &[f32],
         sr: u32,
+        target_sr: u32,
     ) -> Result<Vec<Vec<u8>>, DomainError> {
         match self.output_format {
             RealtimeAudioFormat::Pcm16 => {
-                let bytes = f32_to_pcm16_le(samples);
-                Ok(bytes.chunks(1920).map(<[u8]>::to_vec).collect())
+                let pcm = if sr == target_sr {
+                    samples.to_vec()
+                } else {
+                    resample_mono(samples, sr, target_sr)?
+                };
+                let bytes = f32_to_pcm16_le(&pcm);
+                let chunk_bytes = (((target_sr as usize) * 40) / 1000).max(1) * 2;
+                Ok(bytes.chunks(chunk_bytes).map(<[u8]>::to_vec).collect())
             }
             RealtimeAudioFormat::Opus => {
                 let pcm_48k = resample_mono(samples, sr, OPUS_SAMPLE_RATE)?;

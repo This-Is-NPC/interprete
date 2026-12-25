@@ -64,6 +64,11 @@ impl ModelRepository for FsModelCache {
             if final_path.exists() {
                 continue;
             }
+            if let Some(parent) = final_path.parent() {
+                fs::create_dir_all(parent).await.map_err(|err| {
+                    DomainError::Internal(format!("create artifact dir failed: {err}"))
+                })?;
+            }
             if artifact.sha256.chars().all(|c| c == '0') {
                 return Err(DomainError::Integrity(format!(
                     "manifest artifact '{}' has an unpinned placeholder SHA-256",
@@ -71,7 +76,14 @@ impl ModelRepository for FsModelCache {
                 )));
             }
 
-            let part_path = dir.join(format!(".{}.part", artifact.filename));
+            let part_name = format!(
+                ".{}.part",
+                final_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact")
+            );
+            let part_path = final_path.parent().unwrap_or(&dir).join(part_name);
             let resp = self
                 .http
                 .get(&artifact.url)

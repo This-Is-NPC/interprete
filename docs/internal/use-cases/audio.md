@@ -55,15 +55,15 @@ sequenceDiagram
 
 - **Primary actor:** Consumer / Operator
 - **Secondary actors:** None
-- **Goal:** Synthesize input text into chunked streaming audio (`pcm`, `wav`, `opus`) using either an OpenAI-compatible base voice name or an inline `VoiceSpec` (SLERP/linear blend, Pocket TTS `reference_audio_b64`, prosody, and radio DSP FX).
+- **Goal:** Synthesize input text into chunked streaming audio (`pcm`, `wav`, `opus`) using either an OpenAI-compatible base voice name (e.g. `"M1"` for default `pt-BR` Supertonic 2, `"default_pt"` for Pocket TTS Português, `"faber"`/`"cadu"` for Piper pt-BR, or `"pm_alex"` for Kokoro-82M) or an inline `VoiceSpec` (SLERP/linear blend, Pocket TTS `reference_audio_b64`, prosody, and radio DSP FX).
 - **Level:** User goal
 - **Trigger:** Consumer sends `POST /v1/audio/speech` with JSON body `{ model?, voice, input, response_format, speed?, language?, fx? }`, or Operator runs `interprete speak`.
 - **Preconditions:** Non-empty `input`, valid `VoiceSpec`, TTS concurrency slot available.
 - **Main success scenario:**
   1. Driving Adapter (`http::audio::speech` or `cli` `speak`) converts `VoiceInput` via `into_spec()` and calls `AudioService::synthesize_speech`.
   2. `AudioService` validates `VoiceSpec::validate()` in memory and acquires a bounded TTS semaphore permit.
-  3. `ModelService::resolve_tts(voice.engine)` resolves the target `TtsEngine`, and `domain::audio::chunk_text` splits input text into low-latency sentence chunks.
-  4. For each chunk, `TtsEngine::synthesize` generates `24 kHz` PCM, `domain::audio::apply_gain_db` and `apply_fx` apply prosody/Codec FX, and `encode_samples` encodes `pcm`, `wav`, or `opus` bytes for chunked HTTP streaming or file output.
+  3. `ModelService::resolve_tts(voice.engine)` resolves the target `TtsEngine` (`Supertonic`, `PocketTts`, `Piper`, or `Kokoro`), and `domain::audio::chunk_text` splits input text into low-latency sentence chunks.
+  4. For each chunk, `TtsEngine::synthesize` generates PCM at the engine's native sample rate (`44.1 kHz` Supertonic 2, `24 kHz` Pocket TTS/Kokoro-82M, `22.05 kHz` Piper), `domain::audio::apply_gain_db` and `apply_fx` apply prosody/Codec FX, and `encode_samples` encodes `pcm`, `wav`, or `opus` bytes for chunked HTTP streaming or file output.
 - **Extensions:**
   - `2a.` Empty input or invalid `VoiceSpec` -> returns `400 VALIDATION_ERROR`.
   - `2b.` TTS semaphore saturated -> returns `429 CAPACITY_EXHAUSTED`.
@@ -93,7 +93,7 @@ sequenceDiagram
       APP->>DOM: chunk_text(input)
       loop for each sentence chunk
         APP->>DRV: synthesize(voice_spec, chunk, speed, language)
-        DRV-->>APP: SynthesisOutput (24 kHz)
+        DRV-->>APP: SynthesisOutput (native sample rate)
         APP->>DOM: apply_gain_db() / apply_fx()
       end
       opt response_format == opus

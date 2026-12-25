@@ -169,7 +169,7 @@ fn default_stt_model() -> String {
     "parakeet-tdt-0.6b-v3-int8".into()
 }
 fn default_tts_voice() -> String {
-    "pm_alex".into()
+    "M1".into()
 }
 fn default_vad_model() -> String {
     "silero-vad".into()

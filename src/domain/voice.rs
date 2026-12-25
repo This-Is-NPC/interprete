@@ -12,6 +12,7 @@ pub const MAX_BLEND_COMPONENTS: usize = 4;
 #[serde(rename_all = "snake_case")]
 pub enum TtsEngineKind {
     #[default]
+    Supertonic,
     Kokoro,
     PocketTts,
     Piper,
@@ -20,9 +21,18 @@ pub enum TtsEngineKind {
 impl TtsEngineKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Supertonic => "supertonic",
             Self::Kokoro => "kokoro",
             Self::PocketTts => "pocket_tts",
             Self::Piper => "piper",
+        }
+    }
+
+    pub const fn native_sample_rate(self) -> u32 {
+        match self {
+            Self::Supertonic => 44_100,
+            Self::Piper => 22_050,
+            Self::Kokoro | Self::PocketTts => 24_000,
         }
     }
 }
@@ -105,15 +115,17 @@ pub struct VoiceSpec {
 
 impl Default for VoiceSpec {
     fn default() -> Self {
-        Self::from_base_voice("pm_alex")
+        Self::from_base_voice("M1")
     }
 }
 
 impl VoiceSpec {
     pub fn from_base_voice(voice_id: impl Into<String>) -> Self {
+        let id = voice_id.into();
+        let engine = infer_engine_from_voice_id(&id);
         Self {
-            engine: TtsEngineKind::Kokoro,
-            voice: Some(voice_id.into()),
+            engine,
+            voice: Some(id),
             blend: None,
             reference_audio_b64: None,
             prosody: ProsodyConfig::default(),
@@ -183,11 +195,12 @@ impl VoiceSpec {
         }
 
         match self.engine {
-            TtsEngineKind::Kokoro => {
+            TtsEngineKind::Supertonic | TtsEngineKind::Kokoro => {
                 if self.voice.is_none() && self.blend.is_none() {
-                    return Err(DomainError::Validation(
-                        "kokoro voice spec requires 'voice' or 'blend'".into(),
-                    ));
+                    return Err(DomainError::Validation(format!(
+                        "{} voice spec requires 'voice' or 'blend'",
+                        self.engine.as_str()
+                    )));
                 }
             }
             TtsEngineKind::PocketTts => {
@@ -358,9 +371,45 @@ fn l2_norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
-/// Curated list of Kokoro/Pocket built-in base voice identifiers (read-only metadata).
+/// Infers the default TTS engine when a caller sends a bare OpenAI-compatible voice string.
+pub fn infer_engine_from_voice_id(id: &str) -> TtsEngineKind {
+    match id {
+        "F1" | "F2" | "F3" | "F4" | "F5" | "M1" | "M2" | "M3" | "M4" | "M5" => {
+            TtsEngineKind::Supertonic
+        }
+        "faber" | "cadu" => TtsEngineKind::Piper,
+        "default_pt" | "alba" | "azelma" | "cosette" | "eponine" | "fantine" | "javert"
+        | "jean" | "marius" => TtsEngineKind::PocketTts,
+        _ => TtsEngineKind::Kokoro,
+    }
+}
+
+/// Curated list of built-in base voice identifiers across supported TTS engines (read-only metadata).
 pub fn builtin_base_voices() -> Vec<BaseVoiceInfo> {
-    vec![
+    let mut voices = Vec::new();
+    for id in ["M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5"] {
+        voices.push(BaseVoiceInfo {
+            id: id.into(),
+            engine: TtsEngineKind::Supertonic,
+            language: "pt-BR".into(),
+        });
+    }
+    voices.extend([
+        BaseVoiceInfo {
+            id: "default_pt".into(),
+            engine: TtsEngineKind::PocketTts,
+            language: "pt-BR".into(),
+        },
+        BaseVoiceInfo {
+            id: "faber".into(),
+            engine: TtsEngineKind::Piper,
+            language: "pt-BR".into(),
+        },
+        BaseVoiceInfo {
+            id: "cadu".into(),
+            engine: TtsEngineKind::Piper,
+            language: "pt-BR".into(),
+        },
         BaseVoiceInfo {
             id: "pm_alex".into(),
             engine: TtsEngineKind::Kokoro,
@@ -386,22 +435,8 @@ pub fn builtin_base_voices() -> Vec<BaseVoiceInfo> {
             engine: TtsEngineKind::Kokoro,
             language: "en-US".into(),
         },
-        BaseVoiceInfo {
-            id: "af_bella".into(),
-            engine: TtsEngineKind::Kokoro,
-            language: "en-US".into(),
-        },
-        BaseVoiceInfo {
-            id: "af_sarah".into(),
-            engine: TtsEngineKind::Kokoro,
-            language: "en-US".into(),
-        },
-        BaseVoiceInfo {
-            id: "alba".into(),
-            engine: TtsEngineKind::PocketTts,
-            language: "en-US".into(),
-        },
-    ]
+    ]);
+    voices
 }
 
 #[cfg(test)]

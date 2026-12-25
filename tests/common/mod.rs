@@ -17,7 +17,6 @@ use interprete::application::ports::{
 };
 use interprete::composition::app::AppContainer;
 use interprete::composition::config::AppConfig;
-use interprete::domain::audio::TTS_SAMPLE_RATE;
 use interprete::domain::error::DomainError;
 use interprete::domain::voice::{BaseVoiceInfo, TtsEngineKind, VoiceSpec, builtin_base_voices};
 use tempfile::TempDir;
@@ -120,7 +119,7 @@ impl TtsEngine for SyntheticTts {
         _language_override: Option<&str>,
     ) -> Result<SynthesisOutput, DomainError> {
         voice.validate()?;
-        if self.kind == TtsEngineKind::Kokoro {
+        if matches!(self.kind, TtsEngineKind::Supertonic | TtsEngineKind::Kokoro) {
             let _ = voice.resolved_blend()?;
         }
         if self.kind == TtsEngineKind::PocketTts
@@ -140,14 +139,18 @@ impl TtsEngine for SyntheticTts {
         if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
-        // Generate a clean 120 ms 440 Hz tone scaled by text length (capped at 4800 samples).
-        let len = (text.len().max(1) * 240).clamp(2400, 4800);
+        let sample_rate = self.kind.native_sample_rate();
+        // Generate a clean ~120 ms 440 Hz tone scaled by text length at each engine's native rate.
+        let min_samples = (sample_rate as usize) / 10;
+        let max_samples = (sample_rate as usize) / 5;
+        let len =
+            (text.len().max(1) * (sample_rate as usize / 100)).clamp(min_samples, max_samples);
         let samples: Vec<f32> = (0..len)
-            .map(|i| (2.0 * PI * 440.0 * i as f32 / TTS_SAMPLE_RATE as f32).sin() * 0.35)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / sample_rate as f32).sin() * 0.35)
             .collect();
         Ok(SynthesisOutput {
             samples,
-            sample_rate: TTS_SAMPLE_RATE,
+            sample_rate,
         })
     }
 }
@@ -205,6 +208,14 @@ pub fn build_test_app(auth_token: Option<&str>, tts_delay_ms: u64) -> (AppContai
 
     let mut tts_engines: HashMap<TtsEngineKind, Arc<dyn TtsEngine>> = HashMap::new();
     tts_engines.insert(
+        TtsEngineKind::Supertonic,
+        Arc::new(SyntheticTts::new(
+            TtsEngineKind::Supertonic,
+            "supertonic-2-onnx",
+            tts_delay_ms,
+        )),
+    );
+    tts_engines.insert(
         TtsEngineKind::Kokoro,
         Arc::new(SyntheticTts::new(
             TtsEngineKind::Kokoro,
@@ -217,6 +228,14 @@ pub fn build_test_app(auth_token: Option<&str>, tts_delay_ms: u64) -> (AppContai
         Arc::new(SyntheticTts::new(
             TtsEngineKind::PocketTts,
             "pocket-tts-onnx",
+            tts_delay_ms,
+        )),
+    );
+    tts_engines.insert(
+        TtsEngineKind::Piper,
+        Arc::new(SyntheticTts::new(
+            TtsEngineKind::Piper,
+            "piper-pt-br-faber",
             tts_delay_ms,
         )),
     );

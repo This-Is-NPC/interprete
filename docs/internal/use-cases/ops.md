@@ -9,9 +9,9 @@ use_cases:
 
 - **Primary actor:** Operator / Consumer
 - **Secondary actors:** None
-- **Goal:** Verify daemon liveness, security posture, CPU features, ONNX Runtime availability, loaded models, and supported formats.
+- **Goal:** Verify daemon liveness, security posture, CPU features, ONNX Runtime availability, loaded models, and supported formats, and serve the simplified offline web playground (`GET /`).
 - **Level:** User goal
-- **Trigger:** Consumer calls `GET /health`, `GET /v1/capabilities`, or `GET /v1/models`, or Operator runs `interprete doctor`.
+- **Trigger:** Consumer opens `GET /` or calls `GET /health`, `GET /v1/capabilities`, or `GET /v1/models`, or Operator runs `interprete doctor`.
 - **Preconditions:** For HTTP endpoints, daemon is running and caller supplies Bearer token if bound to a non-loopback address.
 - **Main success scenario:**
   1. Driving Adapter validates optional Bearer token (`auth::bearer_auth`) and routes request to `HealthService`.
@@ -26,7 +26,7 @@ use_cases:
 
 ```mermaid
 sequenceDiagram
-  participant DA as Driving Adapter: http::system / cli
+  participant DA as Driving Adapter: http::system / http::playground / cli
   participant APP as Application: HealthService / ModelService
   participant DOM as Domain: model::builtin_catalog
   participant DRV as Driven Adapter: FsModelCache

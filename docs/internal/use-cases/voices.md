@@ -9,7 +9,7 @@ use_cases:
 
 - **Primary actor:** Consumer / Operator
 - **Secondary actors:** None
-- **Goal:** Query the read-only catalog of built-in base voices across TTS engines (filtered by language or engine) so consumers can construct and validate stateless inline `VoiceSpec` payloads without storing presets in Intérprete.
+- **Goal:** Query the read-only catalog of built-in base voices across all TTS engines (`supertonic`, `pocket_tts`, `piper`, `kokoro`) — filtered by language or engine — so consumers and the `GET /` playground can construct and validate stateless inline `VoiceSpec` payloads without storing presets in Intérprete.
 - **Level:** User goal
 - **Trigger:** Consumer calls `GET /v1/voices` (with optional `language` / `engine` query parameters) or Operator runs `interprete voices list`.
 - **Preconditions:** None (read-only metadata endpoint; no `$DATA_DIR/voices/` storage exists).
@@ -17,7 +17,7 @@ use_cases:
   1. Driving Adapter parses optional `VoiceFilter` (`language`, `engine`) and calls `AudioService::list_base_voices(&filter)`.
   2. `ModelService::list_base_voices` merges `domain::voice::builtin_base_voices()` with each registered `TtsEngine::list_base_voices()` output and applies `BaseVoiceInfo::matches_filter`.
   3. Driving Adapter returns `{ object: "list", data: BaseVoiceInfo[] }` (HTTP) or formatted table/JSON (CLI).
-  4. When the Consumer later supplies a `VoiceInput` (simple base voice name or inline `VoiceSpec` with SLERP/linear blend or Pocket TTS `reference_audio_b64`) to synthesis or realtime endpoints, `VoiceSpec::validate()` enforces speed, gain, blend component count/weight, and engine-specific invariants strictly in memory.
+  4. When the Consumer later supplies a `VoiceInput` (simple base voice name such as `"M1"`, `"default_pt"`, `"faber"`, or `"pm_alex"`, or an inline `VoiceSpec` with Supertonic/Kokoro SLERP/linear blend or Pocket TTS `reference_audio_b64`) to synthesis or realtime endpoints, `VoiceSpec::validate()` enforces speed, gain, blend component count/weight, and engine-specific invariants strictly in memory.
 - **Extensions:**
   - `1a.` Consumer attempts `POST /v1/voices` or any preset mutation route -> Driving Adapter rejects with `405 Method Not Allowed` (or `404 Not Found`); zero files are written to disk.
   - `4a.` Inline `VoiceSpec` violates prosody bounds (`speed` outside `0.50..=2.00`, `gain_db` outside `-12.0..=12.0`), blend component bounds (`1..=4`, positive finite weights), or engine-required fields -> Domain returns `400 VALIDATION_ERROR`.

@@ -25,6 +25,7 @@ async fn spawn_ws_server(tts_delay_ms: u64) -> (String, tempfile::TempDir) {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn realtime_ws_pcm16_vad_and_tts_streaming() {
     let (url, _dir) = spawn_ws_server(0).await;
     let (mut ws, _) = connect_async(&url).await.expect("connect WS");
@@ -33,7 +34,7 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
         json!({
             "type": "session.configure",
             "language": "pt-BR",
-            "voice": "pm_alex",
+            "voice": "M1",
             "vad": { "enabled": true, "threshold": 0.5, "silence_ms": 20 },
             "input_format": "pcm16",
             "output_format": "pcm16"
@@ -49,9 +50,10 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
     assert!(matches!(
         ready,
         ServerEvent::SessionReady {
+            ref voice_engine,
             vad_enabled: true,
             ..
-        }
+        } if voice_engine == "supertonic"
     ));
 
     // Send 100ms loud speech frame + silence frames to trigger VAD start/end + stt.final
@@ -103,7 +105,7 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
     .await
     .unwrap();
 
-    let mut saw_start = false;
+    let mut start_sample_rate = None;
     let mut binary_bytes = 0usize;
     let mut saw_end = false;
     while let Some(Ok(msg)) = ws.next().await {
@@ -111,7 +113,9 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
             Message::Text(txt) => {
                 let ev: ServerEvent = serde_json::from_str(&txt).unwrap();
                 match ev {
-                    ServerEvent::TtsAudioStart { .. } => saw_start = true,
+                    ServerEvent::TtsAudioStart { sample_rate, .. } => {
+                        start_sample_rate = Some(sample_rate);
+                    }
                     ServerEvent::TtsAudioEnd { .. } => {
                         saw_end = true;
                         break;
@@ -123,7 +127,35 @@ async fn realtime_ws_pcm16_vad_and_tts_streaming() {
             _ => {}
         }
     }
-    assert!(saw_start && saw_end && binary_bytes > 0);
+    assert_eq!(start_sample_rate, Some(44_100));
+    assert!(saw_end && binary_bytes > 0);
+
+    // Verify Piper override advertises its native 22_050 Hz sample rate in pcm16 mode.
+    ws.send(Message::Text(
+        json!({
+            "type": "tts.speak",
+            "utterance_id": "utt-piper",
+            "text": "Teste Piper.",
+            "voice": "faber",
+            "flush": true
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let mut piper_rate = None;
+    while let Some(Ok(msg)) = ws.next().await {
+        if let Message::Text(txt) = msg {
+            let ev: ServerEvent = serde_json::from_str(&txt).unwrap();
+            match ev {
+                ServerEvent::TtsAudioStart { sample_rate, .. } => piper_rate = Some(sample_rate),
+                ServerEvent::TtsAudioEnd { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(piper_rate, Some(22_050));
 }
 
 #[tokio::test]
