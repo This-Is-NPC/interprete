@@ -225,6 +225,50 @@ pub fn apply_gain_db(samples: &mut [f32], gain_db: f32) {
     }
 }
 
+/// Ensures synthesized audio has at least `min_lead_ms` of leading silence and
+/// `min_trail_ms` of trailing silence so playback backends do not clip utterance edges.
+pub fn ensure_silence_margins(
+    samples: &mut Vec<f32>,
+    sample_rate: u32,
+    min_lead_ms: u32,
+    min_trail_ms: u32,
+) {
+    if samples.is_empty() || sample_rate == 0 {
+        return;
+    }
+
+    let Some(first_active) = samples.iter().position(|s| s.abs() > 0.01) else {
+        return;
+    };
+    let last_active = samples
+        .iter()
+        .rposition(|s| s.abs() > 0.01)
+        .unwrap_or(first_active);
+
+    let min_lead_samples = (u64::from(sample_rate) * u64::from(min_lead_ms) / 1000) as usize;
+    let min_trail_samples = (u64::from(sample_rate) * u64::from(min_trail_ms) / 1000) as usize;
+
+    let lead_pad = min_lead_samples.saturating_sub(first_active);
+    let existing_trail = samples.len().saturating_sub(last_active + 1);
+    let trail_pad = min_trail_samples.saturating_sub(existing_trail);
+
+    if lead_pad == 0 && trail_pad == 0 {
+        return;
+    }
+
+    if lead_pad > 0 {
+        let mut padded = Vec::with_capacity(lead_pad + samples.len() + trail_pad);
+        padded.resize(lead_pad, 0.0);
+        padded.extend_from_slice(samples);
+        if trail_pad > 0 {
+            padded.resize(padded.len() + trail_pad, 0.0);
+        }
+        *samples = padded;
+    } else if trail_pad > 0 {
+        samples.resize(samples.len() + trail_pad, 0.0);
+    }
+}
+
 /// Applies optional tactical radio DSP chain (bandpass 300-3400Hz + soft compression + squelch tail).
 pub fn apply_fx(samples: &mut Vec<f32>, sample_rate: u32, profile: FxProfile) {
     if matches!(profile, FxProfile::None) || samples.is_empty() {
@@ -466,5 +510,49 @@ mod tests {
         apply_fx(&mut samples, TTS_SAMPLE_RATE, FxProfile::CodecTactical);
         assert!(samples.len() > 2400);
         assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    #[test]
+    fn ensure_silence_margins_pads_immediate_onset_and_tail() {
+        let mut samples = vec![0.5_f32; 1000];
+        ensure_silence_margins(&mut samples, TTS_SAMPLE_RATE, 250, 120);
+
+        let expected_lead = 6_000; // 250 ms at 24 kHz
+        let expected_trail = 2_880; // 120 ms at 24 kHz
+        assert_eq!(samples.len(), expected_lead + 1000 + expected_trail);
+        assert!(samples[..expected_lead].iter().all(|&s| s == 0.0));
+        assert!(
+            samples[expected_lead..expected_lead + 1000]
+                .iter()
+                .all(|&s| (s - 0.5).abs() < f32::EPSILON)
+        );
+        assert!(samples[expected_lead + 1000..].iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn ensure_silence_margins_skips_extra_leading_pad_when_sufficient() {
+        let lead = 7_000; // > 6_000 (250 ms at 24 kHz)
+        let active = 1_000;
+        let mut samples = vec![0.0_f32; lead];
+        samples.extend(std::iter::repeat_n(0.4_f32, active));
+
+        ensure_silence_margins(&mut samples, TTS_SAMPLE_RATE, 250, 120);
+
+        // No extra leading padding added; only 120 ms (2880 samples) appended at tail.
+        assert_eq!(samples.len(), lead + active + 2_880);
+        assert_eq!(samples.iter().position(|s| s.abs() > 0.01), Some(lead));
+        assert!(samples[lead + active..].iter().all(|&s| s == 0.0));
+
+        // Already having both sufficient lead and trail is a complete no-op.
+        let len_before = samples.len();
+        ensure_silence_margins(&mut samples, TTS_SAMPLE_RATE, 250, 120);
+        assert_eq!(samples.len(), len_before);
+    }
+
+    #[test]
+    fn ensure_silence_margins_empty_buffer_is_noop() {
+        let mut samples = Vec::new();
+        ensure_silence_margins(&mut samples, TTS_SAMPLE_RATE, 250, 120);
+        assert_eq!(samples, [] as [f32; 0]);
     }
 }

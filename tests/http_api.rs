@@ -34,6 +34,12 @@ async fn playground_html_served_at_root() {
     assert!(html.contains("/v1/audio/speech"));
     assert!(html.contains("/v1/realtime"));
     assert!(html.contains("/v1/models/"));
+    assert!(html.contains("Mackenna (Masculina"));
+    assert!(html.contains("Locutor (Masculina"));
+    assert!(!html.contains("Alba (Feminina"));
+    assert!(!html.contains("Locutora (Feminina"));
+    assert!(html.contains("Sofia (Feminina"));
+    assert!(html.contains("Helena (Feminina"));
 }
 
 #[tokio::test]
@@ -177,10 +183,12 @@ async fn voices_endpoint_is_read_only_base_voice_catalog() {
                 "alba",
                 "announcer",
                 "clara",
+                "sofia",
+                "helena",
+                "luiza",
                 "bruno",
                 "rafael",
                 "diego",
-                "luiza",
             ][..],
         ),
         ("piper", &["faber", "cadu"][..]),

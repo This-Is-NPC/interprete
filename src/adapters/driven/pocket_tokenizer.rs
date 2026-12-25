@@ -411,9 +411,9 @@ fn parse_normalizer_spec(bytes: &[u8]) -> Result<NormalizerConfig, DomainError> 
     while !reader.is_empty() {
         let (field_number, wire_type) = reader.read_tag()?;
         match (field_number, wire_type) {
-            (4, 0) => cfg.add_dummy_prefix = reader.read_varint()? != 0,
-            (5, 0) => cfg.remove_extra_whitespaces = reader.read_varint()? != 0,
-            (6, 0) => cfg.escape_whitespaces = reader.read_varint()? != 0,
+            (3, 0) => cfg.add_dummy_prefix = reader.read_varint()? != 0,
+            (4, 0) => cfg.remove_extra_whitespaces = reader.read_varint()? != 0,
+            (5, 0) => cfg.escape_whitespaces = reader.read_varint()? != 0,
             (_, wt) => reader.skip_field(wt)?,
         }
     }
@@ -705,5 +705,41 @@ mod tests {
             PocketTokenizer::from_bytes(&truncated),
             Err(DomainError::Integrity(_))
         ));
+    }
+
+    fn encode_normalizer_spec(
+        add_dummy_prefix: bool,
+        remove_extra_whitespaces: bool,
+        escape_whitespaces: bool,
+    ) -> Vec<u8> {
+        let mut msg = Vec::new();
+        push_tag(&mut msg, 3, 0);
+        push_varint(&mut msg, u64::from(add_dummy_prefix));
+        push_tag(&mut msg, 4, 0);
+        push_varint(&mut msg, u64::from(remove_extra_whitespaces));
+        push_tag(&mut msg, 5, 0);
+        push_varint(&mut msg, u64::from(escape_whitespaces));
+        msg
+    }
+
+    #[test]
+    fn normalizer_spec_uses_sentencepiece_proto_field_numbers() {
+        let mut model_bytes = build_synthetic_model(false);
+        let normalizer = encode_normalizer_spec(true, false, true);
+        push_bytes_field(&mut model_bytes, 3, &normalizer);
+
+        let tok = PocketTokenizer::from_bytes(&model_bytes).unwrap();
+        assert!(tok.normalizer.add_dummy_prefix);
+        assert!(!tok.normalizer.remove_extra_whitespaces);
+        assert!(tok.normalizer.escape_whitespaces);
+
+        // Leading dummy prefix `▁` must be prepended so "hello" encodes as `▁hello` (ID 4).
+        let ids = tok.encode("hello world!");
+        assert_eq!(ids, vec![4, 7, 10]);
+        assert_eq!(tok.decode_piece(ids[0]), Some("▁hello"));
+
+        // With remove_extra_whitespaces=false, repeated spaces remain as explicit `▁` pieces.
+        let spaced_ids = tok.encode("hello  world!");
+        assert_eq!(spaced_ids, vec![4, 3, 7, 10]);
     }
 }

@@ -236,6 +236,16 @@ pub fn builtin_catalog() -> Vec<ModelManifest> {
                     sha256: "10d947a5f12cc0f3b009a91d8b22c2f9e4ecd3c42d9f63ecfbe5b8facb74004c".into(),
                 },
                 ModelArtifact {
+                    filename: "voices/sofia.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p229_023_enhanced.wav".into(),
+                    sha256: "309cf91a895830f15842b398f69a4962cb1f7e0bfab10e25dd27838e826c204b".into(),
+                },
+                ModelArtifact {
+                    filename: "voices/helena.wav".into(),
+                    url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p231_023_enhanced.wav".into(),
+                    sha256: "27dc3a8c5c9986790e5dabcf86886730a98b223a0f66a16089255bbbc6e68bcd".into(),
+                },
+                ModelArtifact {
                     filename: "voices/bruno.wav".into(),
                     url: "https://huggingface.co/kyutai/tts-voices/resolve/main/vctk/p226_023_enhanced.wav".into(),
                     sha256: "24d12e5ffae86407fd8190448bb630c2ce60dc955ad6254dd7262d4aaf1b1f72".into(),

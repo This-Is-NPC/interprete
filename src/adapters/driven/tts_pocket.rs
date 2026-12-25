@@ -37,7 +37,6 @@ const DEFAULT_BOS_BEFORE_VOICE_FILE: &str = "bos_before_voice.npy";
 const FLOW_MATCHING_STEPS: usize = 8;
 const FLOW_TEMPERATURE: f32 = 0.7;
 const EOS_LOGIT_THRESHOLD: f32 = -4.0;
-const DEFAULT_FRAMES_AFTER_EOS: usize = 2;
 const MIN_GENERATION_FRAMES: usize = 4;
 const MAX_GENERATION_FRAMES: usize = 1_500;
 const MIMI_DECODE_CHUNK_FRAMES: usize = 15;
@@ -335,7 +334,7 @@ fn run_synthesis_blocking(
 
     let max_tokens_per_chunk = loaded.bundle.max_token_per_chunk.filter(|&n| n > 0);
     let text_chunks = chunk_text_grouped(text, 200);
-    let mut token_chunks = Vec::with_capacity(text_chunks.len());
+    let mut token_chunks: Vec<(String, Vec<i64>)> = Vec::with_capacity(text_chunks.len());
     for chunk in &text_chunks {
         let prepared = prepare_text_prompt(chunk, &loaded.bundle);
         if prepared.is_empty() {
@@ -351,11 +350,13 @@ fn run_synthesis_blocking(
     let mut pcm = Vec::new();
     let mut rng = rand::rng();
 
-    for (chunk_idx, token_ids) in token_chunks.iter().enumerate() {
+    for (chunk_idx, (chunk_text, token_ids)) in token_chunks.iter().enumerate() {
         if token_ids.is_empty() {
             continue;
         }
 
+        let effective_frames_after_eos =
+            compute_frames_after_eos(chunk_text, loaded.bundle.model_recommended_frames_after_eos);
         let text_embeddings = run_text_conditioner(&mut loaded.text_conditioner, token_ids)?;
         let latents = generate_latent_frames(
             loaded,
@@ -363,6 +364,7 @@ fn run_synthesis_blocking(
             &flow_net_plan,
             &speaker_prompt,
             &text_embeddings,
+            effective_frames_after_eos,
             &mut rng,
         )?;
 
@@ -714,20 +716,29 @@ fn prepare_text_prompt(chunk: &str, bundle: &PocketBundleConfig) -> String {
     text
 }
 
+fn compute_frames_after_eos(chunk_text: &str, bundle_recommended: Option<usize>) -> usize {
+    if let Some(recommended) = bundle_recommended {
+        return recommended;
+    }
+    let word_count = chunk_text.split_whitespace().count();
+    let guess = if word_count <= 4 { 3 } else { 1 };
+    guess + 2
+}
+
 fn encode_chunk_bounded(
     tokenizer: &PocketTokenizer,
     chunk: &str,
     max_tokens: Option<usize>,
-) -> Vec<Vec<i64>> {
+) -> Vec<(String, Vec<i64>)> {
     let full_tokens = tokenizer.encode(chunk);
     if full_tokens.is_empty() {
         return Vec::new();
     }
     let Some(limit) = max_tokens.filter(|&n| n > 0) else {
-        return vec![full_tokens];
+        return vec![(chunk.to_string(), full_tokens)];
     };
     if full_tokens.len() <= limit {
-        return vec![full_tokens];
+        return vec![(chunk.to_string(), full_tokens)];
     }
 
     let mut out = Vec::new();
@@ -748,8 +759,10 @@ fn encode_chunk_bounded(
         }
 
         if !current_tokens.is_empty() {
-            out.push(std::mem::take(&mut current_tokens));
-            current_text.clear();
+            out.push((
+                std::mem::take(&mut current_text),
+                std::mem::take(&mut current_tokens),
+            ));
         }
 
         let word_tokens = tokenizer.encode(word);
@@ -759,14 +772,14 @@ fn encode_chunk_bounded(
         } else {
             for slice in word_tokens.chunks(limit) {
                 if !slice.is_empty() {
-                    out.push(slice.to_vec());
+                    out.push((word.to_string(), slice.to_vec()));
                 }
             }
         }
     }
 
     if !current_tokens.is_empty() {
-        out.push(current_tokens);
+        out.push((current_text, current_tokens));
     }
     out
 }
@@ -1610,12 +1623,9 @@ fn generate_latent_frames(
     flow_plan: &FlowLmFlowPlan,
     speaker_prompt: &Array3<f32>,
     text_embeddings: &Array3<f32>,
+    frames_after_eos: usize,
     rng: &mut impl Rng,
 ) -> Result<Vec<Vec<f32>>, DomainError> {
-    let frames_after_eos = loaded
-        .bundle
-        .model_recommended_frames_after_eos
-        .unwrap_or(DEFAULT_FRAMES_AFTER_EOS);
     let mut states = allocate_initial_states(
         &loaded.flow_lm_main,
         &main_plan.state_slots,
@@ -2070,11 +2080,18 @@ fn run_mimi_decoder(
         pcm.extend_from_slice(&chunk_audio);
     }
 
-    // Apply a 5 ms half-cosine fade-in (120 samples at 24 kHz) to eliminate sample-0 DC clicks.
-    let fade_samples = pcm.len().min(120);
-    for (i, sample) in pcm[..fade_samples].iter_mut().enumerate() {
-        let ramp = 0.5 * (1.0 - (PI * i as f32 / fade_samples as f32).cos());
-        *sample *= ramp;
+    // Apply 5 ms half-cosine fade-in and fade-out (120 samples at 24 kHz) to eliminate boundary clicks.
+    let fade = (pcm.len() / 2).min(120);
+    if fade > 0 {
+        for (i, sample) in pcm[..fade].iter_mut().enumerate() {
+            let ramp = 0.5 * (1.0 - (PI * i as f32 / fade as f32).cos());
+            *sample *= ramp;
+        }
+        let tail_start = pcm.len() - fade;
+        for (i, sample) in pcm[tail_start..].iter_mut().enumerate() {
+            let ramp = f32::midpoint(1.0, (PI * (i + 1) as f32 / fade as f32).cos());
+            *sample *= ramp;
+        }
     }
 
     Ok(pcm)
@@ -2662,6 +2679,30 @@ mod tests {
         assert_eq!(
             prepare_text_prompt("uma frase longa com cinco palavras", &padded_bundle),
             "Uma frase longa com cinco palavras."
+        );
+    }
+
+    #[test]
+    fn compute_frames_after_eos_heuristic_and_bundle_override() {
+        // Short chunks (<= 4 words) get 5 frames (400 ms).
+        assert_eq!(compute_frames_after_eos("Olá!", None), 5);
+        assert_eq!(compute_frames_after_eos("Um dois três quatro", None), 5);
+
+        // Longer chunks (> 4 words) get 3 frames (240 ms).
+        assert_eq!(
+            compute_frames_after_eos("Um dois três quatro cinco", None),
+            3
+        );
+        assert_eq!(
+            compute_frames_after_eos("Falando em português brasileiro com naturalidade.", None),
+            3
+        );
+
+        // Explicit bundle recommendation overrides the word-count heuristic.
+        assert_eq!(compute_frames_after_eos("Olá!", Some(2)), 2);
+        assert_eq!(
+            compute_frames_after_eos("Uma frase longa com muitas palavras", Some(7)),
+            7
         );
     }
 }

@@ -8,7 +8,8 @@ use crate::application::model_service::ModelService;
 use crate::application::ports::{AudioCodec, TranscriptResult};
 use crate::domain::audio::{
     AudioFormat, STT_SAMPLE_RATE, TTS_SAMPLE_RATE, apply_fx, apply_gain_db, chunk_text_grouped,
-    decode_wav_mono_f32, encode_wav_pcm16, f32_to_pcm16_le, pcm16_le_to_f32, resample_mono,
+    decode_wav_mono_f32, encode_wav_pcm16, ensure_silence_margins, f32_to_pcm16_le,
+    pcm16_le_to_f32, resample_mono,
 };
 use crate::domain::error::DomainError;
 use crate::domain::voice::{BaseVoiceInfo, FxProfile, VoiceFilter, VoiceSpec};
@@ -148,6 +149,8 @@ impl AudioService {
             apply_fx(&mut out.samples, sample_rate, fx);
             full_samples.extend_from_slice(&out.samples);
         }
+
+        ensure_silence_margins(&mut full_samples, sample_rate, 250, 120);
 
         let audio_secs = full_samples.len() as f32 / sample_rate as f32;
         let elapsed_secs = started.elapsed().as_secs_f32();
