@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod auth;
 pub mod error;
+pub mod playground;
 pub mod realtime;
 pub mod system;
 pub mod voices;
@@ -31,6 +32,7 @@ pub struct HttpState {
 
 pub fn build_router(state: HttpState) -> Router {
     Router::new()
+        .route("/", get(playground::index))
         .route("/health", get(system::health))
         .route("/v1/capabilities", get(system::capabilities))
         .route("/v1/models", get(system::models))

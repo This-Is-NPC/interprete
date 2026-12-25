@@ -36,6 +36,7 @@ interprete serve --listen 127.0.0.1:7740
 
 ## Interface Overview
 
+- **Built-in Web Playground:** `GET /` (single-file offline UI to type text, blend voices, tune speed/FX, play audio, and test `WS /v1/realtime`)
 - **System & Models:** `GET /health`, `GET /v1/capabilities`, `GET /v1/models`
 - **Built-In Base Voices (read-only):** `GET /v1/voices`
 - **OpenAI-Compatible Audio:** `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`

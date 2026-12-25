@@ -17,6 +17,25 @@ async fn body_bytes(body: Body) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn playground_html_served_at_root() {
+    let (app, _dir) = common::build_test_app(None, 0);
+    let router = build_router(app.http_state());
+
+    let resp = router
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    let html = String::from_utf8(body_bytes(resp.into_body()).await).unwrap();
+    assert!(html.contains("/v1/audio/speech"));
+    assert!(html.contains("/v1/realtime"));
+}
+
+#[tokio::test]
 async fn health_capabilities_and_bearer_auth() {
     let (app, _dir) = common::build_test_app(Some("top-secret-token"), 0);
     let router = build_router(app.http_state());

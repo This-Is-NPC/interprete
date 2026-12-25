@@ -20,7 +20,7 @@ Dependency rule: dependencies point strictly inward toward `Domain`. `Driving Ad
 
 | Module | Role | Responsibility |
 | --- | --- | --- |
-| `src/adapters/driving/http/` | Driving Adapter | Axum routes (`/health`, `/v1/capabilities`, `/v1/models`, read-only `/v1/voices`, `/v1/audio/*`, `WS /v1/realtime`), Bearer auth middleware, Unix/TCP server |
+| `src/adapters/driving/http/` | Driving Adapter | Axum routes (`GET /` playground, `/health`, `/v1/capabilities`, `/v1/models`, read-only `/v1/voices`, `/v1/audio/*`, `WS /v1/realtime`), Bearer auth middleware, Unix/TCP server |
 | `src/adapters/driving/cli.rs` | Driving Adapter | `clap` CLI (`serve`, `models`, `voices`, `speak`, `doctor`) |
 | `src/application/ports.rs` | Application | Port traits (`SttEngine`, `TtsEngine`, `VadEngine`, `ModelRepository`, `AudioCodec`) |
 | `src/application/audio_service.rs` | Application | Batch transcription, stateless speech synthesis, read-only base voice listing, concurrency semaphores |

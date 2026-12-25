@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Intérprete — Voice Playground</title>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --panel: #141922;
+      --panel-2: #1b2230;
+      --border: #263144;
+      --text: #e6edf7;
+      --muted: #8ea0ba;
+      --accent: #4ade80;
+      --accent-dim: #163326;
+      --warn: #f59e0b;
+      --err: #f87171;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      padding: 24px;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; display: grid; gap: 18px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.02em; display: flex; align-items: center; gap: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 0.78rem; }
+    .badge {
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.ok { border-color: #24573b; color: var(--accent); background: var(--accent-dim); }
+    .grid { display: grid; grid-template-columns: 1.35fr 1fr; gap: 18px; }
+    @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card h2 { margin: 0; font-size: 0.95rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    label { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; color: var(--muted); }
+    textarea, select, input[type="text"], input[type="file"] {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font: inherit;
+    }
+    textarea { min-height: 112px; resize: vertical; font-size: 0.98rem; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    .slider-head { display: flex; justify-content: space-between; font-size: 0.83rem; color: var(--muted); }
+    .slider-val { font-family: var(--mono); color: var(--text); }
+    input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.9rem;
+      transition: filter 0.15s ease;
+    }
+    button:hover:not(:disabled) { filter: brightness(1.15); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--accent); color: #08130c; border-color: var(--accent); }
+    button.danger { background: #3b171b; border-color: #7f1d1d; color: var(--err); }
+    audio { width: 100%; height: 42px; }
+    .status {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+      background: #0e131b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .status.error { color: var(--err); border-color: #6b2126; }
+    .status.ok { color: var(--accent); border-color: #24573b; }
+    .log {
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      background: #0e131b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      height: 190px;
+      overflow-y: auto;
+      color: var(--muted);
+    }
+    .log div { margin-bottom: 4px; }
+    .hidden { display: none !important; }
+    .hint { font-size: 0.78rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1><span class="dot"></span> Intérprete <span class="hint">stateless voice playground</span></h1>
+      <div class="badges" id="modelBadges">
+        <span class="badge">loading status…</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>Text to Speech — POST /v1/audio/speech</h2>
+
+        <label>
+          Texto (Ctrl+Enter para tocar)
+          <textarea id="ttsText">Olá! O Intérprete está rodando localmente em CPU e pronto para dar voz aos seus agentes.</textarea>
+        </label>
+
+        <div class="row">
+          <label>
+            Engine
+            <select id="engine">
+              <option value="kokoro" selected>kokoro (Kokoro-82M + SLERP)</option>
+              <option value="pocket_tts">pocket_tts (Zero-shot WAV)</option>
+            </select>
+          </label>
+          <label>
+            Idioma
+            <select id="language">
+              <option value="pt-BR" selected>pt-BR (Português BR)</option>
+              <option value="en-US">en-US (English US)</option>
+              <option value="en-GB">en-GB (English UK)</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="kokoroControls" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="row">
+            <label>
+              Voz A
+              <select id="voiceA"></select>
+            </label>
+            <label>
+              Voz B (blend opcional)
+              <select id="voiceB"></select>
+            </label>
+          </div>
+          <div class="row">
+            <label>
+              <span class="slider-head"><span>Mix A ↔ B</span><span class="slider-val" id="mixVal">100% A</span></span>
+              <input id="mixSlider" type="range" min="0" max="100" step="5" value="0" />
+            </label>
+            <label>
+              Método de Blend
+              <select id="blendMethod">
+                <option value="slerp" selected>SLERP (preserva energia vocal)</option>
+                <option value="linear">Linear</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div id="pocketControls" class="hidden" style="display:flex;flex-direction:column;gap:10px;">
+          <label>
+            Clipe de referência WAV (1–30 s, enviado inline em base64)
+            <input id="refFile" type="file" accept="audio/wav,.wav" />
+          </label>
+          <span class="hint">Nenhum arquivo de voz é salvo em disco pelo Intérprete.</span>
+        </div>
+
+        <div class="row-3">
+          <label>
+            <span class="slider-head"><span>Velocidade</span><span class="slider-val" id="speedVal">1.00×</span></span>
+            <input id="speedSlider" type="range" min="0.50" max="2.00" step="0.05" value="1.00" />
+          </label>
+          <label>
+            <span class="slider-head"><span>Ganho</span><span class="slider-val" id="gainVal">0.0 dB</span></span>
+            <input id="gainSlider" type="range" min="-12" max="12" step="0.5" value="0" />
+          </label>
+          <label>
+            Filtro Codec
+            <select id="fxProfile">
+              <option value="none" selected>none (limpo)</option>
+              <option value="codec_subtle">codec_subtle</option>
+              <option value="codec_tactical">codec_tactical</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button id="playBtn" class="primary">▶ Sintetizar e Tocar</button>
+          <select id="format" style="width:auto;">
+            <option value="wav" selected>WAV</option>
+            <option value="opus">Opus (Ogg)</option>
+          </select>
+          <span id="latencyBadge" class="hint"></span>
+        </div>
+
+        <audio id="player" controls></audio>
+        <div id="ttsStatus" class="status">Pronto. Clique em "Sintetizar e Tocar".</div>
+      </section>
+
+      <section class="card">
+        <h2>Realtime — WS /v1/realtime</h2>
+        <div class="actions">
+          <button id="wsConnectBtn">Conectar WS</button>
+          <button id="wsSpeakBtn" disabled>Falar texto via WS</button>
+          <button id="wsCancelBtn" class="danger" disabled>⚡ Cancelar (Barge-In)</button>
+        </div>
+        <div class="actions">
+          <button id="micBtn" disabled>🎙 Segurar/Alternar Mic (PCM16)</button>
+          <button id="commitBtn" disabled>Enviar stt.commit</button>
+        </div>
+        <div class="log" id="wsLog"></div>
+        <span class="hint">O streaming WS usa a mesma voz, blend, velocidade e filtro configurados ao lado.</span>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let currentBlobUrl = null;
+    let refAudioB64 = null;
+    let ws = null;
+    let audioCtx = null;
+    let micStream = null;
+    let micProc = null;
+    let nextPlayTime = 0;
+
+    function logWs(msg) {
+      const el = document.createElement('div');
+      const ts = new Date().toLocaleTimeString('pt-BR', { hour12: false });
+      el.textContent = `[${ts}] ${msg}`;
+      $('wsLog').appendChild(el);
+      $('wsLog').scrollTop = $('wsLog').scrollHeight;
+    }
+
+    function setStatus(text, cls = '') {
+      const el = $('ttsStatus');
+      el.textContent = text;
+      el.className = 'status' + (cls ? ' ' + cls : '');
+    }
+
+    async function loadMeta() {
+      try {
+        const [modelsRes, voicesRes] = await Promise.all([
+          fetch('/v1/models'),
+          fetch('/v1/voices')
+        ]);
+        const models = (await modelsRes.json()).data || [];
+        const voices = (await voicesRes.json()).data || [];
+
+        const badges = $('modelBadges');
+        badges.innerHTML = '';
+        for (const m of models) {
+          if (m.id.startsWith('whisper') || m.id.startsWith('piper')) continue;
+          const b = document.createElement('span');
+          b.className = 'badge' + (m.installed ? ' ok' : '');
+          b.textContent = `${m.id}: ${m.installed ? (m.loaded ? 'loaded' : 'installed') : 'not pulled'}`;
+          badges.appendChild(b);
+        }
+
+        const kokoroVoices = voices.filter(v => v.engine === 'kokoro');
+        const selA = $('voiceA');
+        const selB = $('voiceB');
+        selA.innerHTML = '';
+        selB.innerHTML = '<option value="">(nenhuma)</option>';
+        for (const v of kokoroVoices) {
+          const optA = new Option(`${v.id} (${v.language})`, v.id);
+          const optB = new Option(`${v.id} (${v.language})`, v.id);
+          selA.add(optA);
+          selB.add(optB);
+        }
+        if ([...selA.options].some(o => o.value === 'pm_alex')) selA.value = 'pm_alex';
+        if ([...selB.options].some(o => o.value === 'pf_dora')) selB.value = 'pf_dora';
+      } catch (err) {
+        setStatus('Erro ao carregar metadados: ' + err.message, 'error');
+      }
+    }
+
+    function buildVoiceSpec() {
+      const engine = $('engine').value;
+      const prosody = {
+        speed: parseFloat($('speedSlider').value),
+        gain_db: parseFloat($('gainSlider').value)
+      };
+      const fx = { profile: $('fxProfile').value };
+
+      if (engine === 'pocket_tts') {
+        const spec = { engine: 'pocket_tts', prosody, fx };
+        if (refAudioB64) {
+          spec.reference_audio_b64 = refAudioB64;
+        } else {
+          spec.voice = 'alba';
+        }
+        return spec;
+      }
+
+      const vA = $('voiceA').value || 'pm_alex';
+      const vB = $('voiceB').value;
+      const mix = parseInt($('mixSlider').value, 10);
+      if (vB && mix > 0) {
+        const wB = +(mix / 100).toFixed(2);
+        const wA = +(1 - wB).toFixed(2);
+        const components = [];
+        if (wA > 0) components.push({ voice: vA, weight: wA });
+        if (wB > 0) components.push({ voice: vB, weight: wB });
+        return {
+          engine: 'kokoro',
+          blend: { method: $('blendMethod').value, components },
+          prosody,
+          fx
+        };
+      }
+      return { engine: 'kokoro', voice: vA, prosody, fx };
+    }
+
+    async function synthesizeAndPlay() {
+      const text = $('ttsText').value.trim();
+      if (!text) return setStatus('Digite algum texto antes de sintetizar.', 'error');
+
+      const btn = $('playBtn');
+      btn.disabled = true;
+      setStatus('Sintetizando…');
+      const started = performance.now();
+
+      try {
+        const payload = {
+          voice: buildVoiceSpec(),
+          input: text,
+          response_format: $('format').value,
+          language: $('language').value
+        };
+        const res = await fetch('/v1/audio/speech', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const errJson = await res.json().catch(() => null);
+          const msg = errJson?.error?.message || `HTTP ${res.status}`;
+          const hint = errJson?.error?.code === 'MODEL_NOT_INSTALLED'
+            ? `\nDica: rode \`interprete models pull ${payload.voice.engine === 'kokoro' ? 'kokoro-82m-onnx' : 'pocket-tts-onnx'}\``
+            : '';
+          setStatus(`Falha: ${msg}${hint}`, 'error');
+          return;
+        }
+        const blob = await res.blob();
+        const elapsed = Math.round(performance.now() - started);
+        if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+        currentBlobUrl = URL.createObjectURL(blob);
+        const player = $('player');
+        player.src = currentBlobUrl;
+        await player.play().catch(() => {});
+        $('latencyBadge').textContent = `${elapsed} ms · ${(blob.size / 1024).toFixed(1)} KB`;
+        setStatus(`OK (${elapsed} ms, ${(blob.size / 1024).toFixed(1)} KB)`, 'ok');
+        loadMeta();
+      } catch (err) {
+        setStatus('Erro de rede: ' + err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    function playPcm16Chunk(arrayBuffer, sampleRate = 24000) {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const view = new Int16Array(arrayBuffer);
+      const buf = audioCtx.createBuffer(1, view.length, sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < view.length; i++) ch[i] = view[i] / 32768;
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now + 0.02;
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+    }
+
+    function toggleWs() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+        return;
+      }
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/v1/realtime`);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        logWs('Conectado em /v1/realtime');
+        $('wsConnectBtn').textContent = 'Desconectar WS';
+        $('wsSpeakBtn').disabled = false;
+        $('wsCancelBtn').disabled = false;
+        $('micBtn').disabled = false;
+        $('commitBtn').disabled = false;
+        ws.send(JSON.stringify({
+          type: 'session.configure',
+          language: $('language').value,
+          voice: buildVoiceSpec(),
+          vad: { enabled: false },
+          input_format: 'pcm16',
+          output_format: 'pcm16'
+        }));
+      };
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          logWs('← ' + ev.data);
+        } else {
+          playPcm16Chunk(ev.data, 24000);
+        }
+      };
+      ws.onclose = () => {
+        logWs('Desconectado');
+        $('wsConnectBtn').textContent = 'Conectar WS';
+        $('wsSpeakBtn').disabled = true;
+        $('wsCancelBtn').disabled = true;
+        $('micBtn').disabled = true;
+        $('commitBtn').disabled = true;
+        stopMic();
+      };
+    }
+
+    async function toggleMic() {
+      if (micStream) {
+        stopMic();
+        return;
+      }
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = audioCtx.createMediaStreamSource(micStream);
+        micProc = audioCtx.createScriptProcessor(4096, 1, 1);
+        const ratio = audioCtx.sampleRate / 16000;
+        micProc.onaudioprocess = (e) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN) return;
+          const inp = e.inputBuffer.getChannelData(0);
+          const outLen = Math.floor(inp.length / ratio);
+          const pcm = new Int16Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const s = Math.max(-1, Math.min(1, inp[Math.floor(i * ratio)]));
+            pcm[i] = Math.round(s * 32767);
+          }
+          ws.send(pcm.buffer);
+        };
+        src.connect(micProc);
+        micProc.connect(audioCtx.destination);
+        $('micBtn').textContent = '⏹ Parar Mic';
+        logWs('Microfone ativo (streaming PCM16 16 kHz)');
+      } catch (err) {
+        logWs('Erro no mic: ' + err.message);
+      }
+    }
+
+    function stopMic() {
+      if (micProc) { micProc.disconnect(); micProc = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      $('micBtn').textContent = '🎙 Segurar/Alternar Mic (PCM16)';
+    }
+
+    $('engine').addEventListener('change', () => {
+      const isPocket = $('engine').value === 'pocket_tts';
+      $('kokoroControls').classList.toggle('hidden', isPocket);
+      $('pocketControls').classList.toggle('hidden', !isPocket);
+    });
+    $('mixSlider').addEventListener('input', () => {
+      const m = parseInt($('mixSlider').value, 10);
+      $('mixVal').textContent = m === 0 ? '100% A' : `${100 - m}% A / ${m}% B`;
+    });
+    $('speedSlider').addEventListener('input', () => {
+      $('speedVal').textContent = `${parseFloat($('speedSlider').value).toFixed(2)}×`;
+    });
+    $('gainSlider').addEventListener('input', () => {
+      $('gainVal').textContent = `${parseFloat($('gainSlider').value).toFixed(1)} dB`;
+    });
+    $('refFile').addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) { refAudioB64 = null; return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        refAudioB64 = res.includes(',') ? res.split(',')[1] : res;
+        setStatus(`Referência carregada em memória (${(file.size / 1024).toFixed(1)} KB).`, 'ok');
+      };
+      reader.readAsDataURL(file);
+    });
+    $('playBtn').addEventListener('click', synthesizeAndPlay);
+    $('ttsText').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') synthesizeAndPlay();
+    });
+    $('wsConnectBtn').addEventListener('click', toggleWs);
+    $('wsSpeakBtn').addEventListener('click', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      nextPlayTime = 0;
+      ws.send(JSON.stringify({
+        type: 'tts.speak',
+        utterance_id: 'pg-' + Date.now(),
+        text: $('ttsText').value.trim(),
+        voice: buildVoiceSpec(),
+        flush: true
+      }));
+    });
+    $('wsCancelBtn').addEventListener('click', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'tts.cancel' }));
+    });
+    $('micBtn').addEventListener('click', toggleMic);
+    $('commitBtn').addEventListener('click', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'stt.commit' }));
+    });
+
+    loadMeta();
+  </script>
+</body>
+</html>
